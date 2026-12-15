@@ -29,6 +29,9 @@ pub enum Gesture {
     Pressed,
     /// The hold key has been down long enough to show the overlay.
     ShowOverlay,
+    /// The hold key has been down `HOLD_MS`: this press is a dictation, not a tap
+    /// (reported once, after `ShowOverlay`).
+    HoldConfirmed,
     /// A real hold ended.
     HoldReleased,
     /// A quick press of the hold key ended: not a dictation.
@@ -43,6 +46,7 @@ struct Tracked {
     key: KeyId,
     at: u64,
     shown: bool,
+    confirmed: bool,
     cancelled: bool,
 }
 
@@ -111,7 +115,7 @@ impl Detector {
         if blocked {
             self.last_tap = None;
         }
-        self.tracked = Some(Tracked { key: key.clone(), at: now_ms, shown: false, cancelled: blocked });
+        self.tracked = Some(Tracked { key: key.clone(), at: now_ms, shown: false, confirmed: false, cancelled: blocked });
         if !blocked && self.is_hold(key) { vec![Gesture::Pressed] } else { vec![] }
     }
 
@@ -142,21 +146,26 @@ impl Detector {
         if is_hold { vec![Gesture::TapDiscarded] } else { vec![] }
     }
 
-    /// Call regularly (the app loop does): reports `ShowOverlay` once a hold is long enough.
+    /// Call regularly (the app loop does): reports `ShowOverlay` once a hold is
+    /// long enough to show, then `HoldConfirmed` once it is a hold.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Gesture> {
         let hold = self.hold.clone();
-        match &mut self.tracked {
-            Some(t)
-                if !t.cancelled
-                    && !t.shown
-                    && hold.as_ref() == Some(&t.key)
-                    && now_ms.saturating_sub(t.at) >= SHOW_OVERLAY_MS =>
-            {
+        let mut out = vec![];
+        if let Some(t) = &mut self.tracked
+            && !t.cancelled
+            && hold.as_ref() == Some(&t.key)
+        {
+            let held = now_ms.saturating_sub(t.at);
+            if !t.shown && held >= SHOW_OVERLAY_MS {
                 t.shown = true;
-                vec![Gesture::ShowOverlay]
+                out.push(Gesture::ShowOverlay);
             }
-            _ => vec![],
+            if !t.confirmed && held >= HOLD_MS {
+                t.confirmed = true;
+                out.push(Gesture::HoldConfirmed);
+            }
         }
+        out
     }
 }
 
@@ -347,5 +356,30 @@ mod tests {
         d.set_keys(Some(k("RightAlt")), Some(k("RightAlt")));
         assert_eq!(up(&mut d, "RightAlt", 800), vec![]);
         assert_eq!(d.tick(900), vec![]);
+    }
+
+    #[test]
+    fn a_hold_is_confirmed_once_at_hold_ms() {
+        let mut d = detector();
+        down(&mut d, "RightAlt", 0);
+        assert_eq!(d.tick(160), vec![Gesture::ShowOverlay]);
+        assert_eq!(d.tick(299), vec![]);
+        assert_eq!(d.tick(300), vec![Gesture::HoldConfirmed]);
+        assert_eq!(d.tick(400), vec![]);
+    }
+
+    #[test]
+    fn a_tick_late_past_hold_ms_reports_overlay_then_confirm() {
+        let mut d = detector();
+        down(&mut d, "RightAlt", 0);
+        assert_eq!(d.tick(350), vec![Gesture::ShowOverlay, Gesture::HoldConfirmed]);
+    }
+
+    #[test]
+    fn a_cancelled_hold_is_never_confirmed() {
+        let mut d = detector();
+        down(&mut d, "RightAlt", 0);
+        down(&mut d, "vk:0x41", 100);
+        assert_eq!(d.tick(400), vec![]);
     }
 }

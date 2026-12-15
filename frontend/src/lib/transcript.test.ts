@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseTranscript } from './transcript'
+import { parseTranscript, transcriptMeta } from './transcript'
 
 // Same layout as backend/transcriber/app/markdown.py `to_markdown`.
 const SAMPLE = [
@@ -55,5 +55,17 @@ describe('parseTranscript', () => {
     const t = parseTranscript('- **Speakers:** Speaker\n**[00:00:04] Speaker:** Yes: the numbers first.')
     expect(t.fields['Speakers']).toBe('Speaker')
     expect(t.segments).toEqual([{ speaker: 'others', name: 'Speaker', start: 4, text: 'Yes: the numbers first.' }])
+  })
+})
+
+describe('transcriptMeta', () => {
+  it('shows duration, how long it took, then the engine', () => {
+    const t = parseTranscript(SAMPLE + '\n- **Transcription time:** 2:15')
+    expect(transcriptMeta(t)).toBe('Duration 1:02:05 · Took 2:15 · Cactus Whistle on CPU, 6.1x real time')
+  })
+
+  it('leaves out what an older transcript does not have', () => {
+    expect(transcriptMeta(parseTranscript(SAMPLE))).toBe('Duration 1:02:05 · Cactus Whistle on CPU, 6.1x real time')
+    expect(transcriptMeta(parseTranscript(''))).toBe('')
   })
 })

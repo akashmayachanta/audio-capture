@@ -32,6 +32,7 @@ use rawinput::{RawKeys, Stamped};
 use service::{ServiceState, SpeechService};
 
 pub mod capture;
+pub mod claude_stt;
 pub mod client;
 pub mod controller;
 pub mod gesture;
@@ -68,12 +69,16 @@ pub struct Env<'a> {
     pub transcriber_dir: &'a Path,
 }
 
+#[derive(Debug, PartialEq)]
 enum WorkerMsg {
     Phase(Phase),
     /// The text of the next phrase.
     Piece(String),
     /// Nothing more is coming: how many phrases were transcribed, or why it stopped.
     Done(Result<usize, String>),
+    /// The stream broke after some text arrived: keep that text, show this message.
+    /// Nothing more is coming.
+    Dropped(String),
 }
 
 /// The thread transcribing this dictation's phrases.
@@ -243,6 +248,204 @@ fn api_worker(api: config::SpeechApi, bytes: Vec<u8>, cancel: Arc<AtomicBool>, t
     }
 }
 
+/// How the Claude worker paces itself.
+#[derive(Clone, Copy)]
+struct ClaudeTimings {
+    /// After closing the stream: done once the server was quiet this long.
+    quiet: Duration,
+    /// After closing the stream: done after this at most.
+    close_max: Duration,
+    /// A KeepAlive this often while streaming.
+    keepalive: Duration,
+    /// The longest wait for a token (refresh included) and the connection.
+    token_wait: Duration,
+}
+
+impl ClaudeTimings {
+    const REAL: ClaudeTimings = ClaudeTimings {
+        quiet: Duration::from_millis(1500),
+        close_max: Duration::from_secs(10),
+        keepalive: Duration::from_secs(8),
+        token_wait: Duration::from_secs(20),
+    };
+}
+
+/// Opens the speech-to-text socket: (deadline, cancel) → socket or the user's error.
+type Opener = Box<dyn FnOnce(Instant, &AtomicBool) -> Result<Box<dyn claude_stt::SttSocket>, String> + Send>;
+
+const DROPPED: &str = "The connection to Claude dropped; the rest wasn't transcribed.";
+
+/// `[dictation] engine = "claude"`: streams the dictation's frames to Claude's
+/// speech-to-text while the user talks; each phrase the server ends becomes a
+/// `Piece`. Connects only once the press is `confirmed` as a dictation, or when
+/// the frames end without a cancel (a release before the confirm tick).
+fn claude_worker(open: Opener, frames: Receiver<Vec<f32>>, confirmed: Arc<AtomicBool>, cancel: Arc<AtomicBool>, tx: Sender<WorkerMsg>, t: ClaudeTimings) {
+    use claude_stt::{Event, Recv, Transcript};
+    let cancelled = || cancel.load(Ordering::SeqCst);
+
+    // 1. Until it is a dictation: only buffer.
+    let mut buffered = Vec::new();
+    let mut ended = false;
+    while !confirmed.load(Ordering::SeqCst) {
+        if cancelled() {
+            return;
+        }
+        match frames.recv_timeout(Duration::from_millis(20)) {
+            Ok(f) => buffered.push(f),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                ended = true;
+                break;
+            }
+        }
+    }
+    if cancelled() {
+        return; // a tap or a shortcut: the capture was cancelled before it stopped
+    }
+
+    // 2. Token and connection (frames keep queueing meanwhile).
+    let started = Instant::now();
+    let mut sock = match open(started + t.token_wait, &cancel) {
+        Ok(s) => s,
+        Err(_) if cancelled() => return,
+        Err(e) => {
+            tracing::warn!("claude dictation: could not connect");
+            let _ = tx.send(WorkerMsg::Done(Err(e)));
+            return;
+        }
+    };
+    if cancelled() {
+        sock.close();
+        return;
+    }
+    tracing::info!("claude connect: {} ms", started.elapsed().as_millis());
+
+    // 3. Stream.
+    let mut decimator = crate::audio::extract::Decimator::new();
+    let mut samples_sent = 0usize;
+    let mut send_frame = |sock: &mut Box<dyn claude_stt::SttSocket>, f: &[f32]| -> Result<(), String> {
+        let out = decimator.push(f);
+        samples_sent += out.len();
+        let bytes: Vec<u8> = out.iter().flat_map(|s| s.to_le_bytes()).collect();
+        sock.send_audio(&bytes)
+    };
+    let mut transcript = Transcript::new();
+    let mut pieces = 0usize;
+    let mut last_keepalive = Instant::now();
+    let mut failure: Option<String> = sock.send_text(r#"{"type":"KeepAlive"}"#).err();
+    for f in &buffered {
+        if failure.is_some() {
+            break;
+        }
+        failure = send_frame(&mut sock, f).err();
+    }
+    drop(buffered);
+    let mut closed_at: Option<Instant> = None;
+    let mut last_msg: Option<Instant> = None;
+    let close_stream = |sock: &mut Box<dyn claude_stt::SttSocket>| -> Option<String> {
+        let _ = tx.send(WorkerMsg::Phase(Phase::Transcribing));
+        sock.send_text(r#"{"type":"CloseStream"}"#).err()
+    };
+    if ended && failure.is_none() {
+        failure = close_stream(&mut sock);
+        closed_at = Some(Instant::now());
+    }
+    let how = loop {
+        if cancelled() {
+            sock.close();
+            tracing::info!("claude dictation: cancelled");
+            return;
+        }
+        if let Some(e) = &failure {
+            break Err(e.clone());
+        }
+        match closed_at {
+            None => {
+                loop {
+                    match frames.try_recv() {
+                        Ok(f) => {
+                            if let Err(e) = send_frame(&mut sock, &f) {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            if cancelled() {
+                                break; // handled at the top of the loop
+                            }
+                            failure = close_stream(&mut sock);
+                            closed_at = Some(Instant::now());
+                            break;
+                        }
+                    }
+                }
+                if failure.is_some() || cancelled() {
+                    continue;
+                }
+                if closed_at.is_none() && last_keepalive.elapsed() >= t.keepalive {
+                    last_keepalive = Instant::now();
+                    if let Err(e) = sock.send_text(r#"{"type":"KeepAlive"}"#) {
+                        failure = Some(e);
+                        continue;
+                    }
+                }
+            }
+            Some(at) => {
+                let since = last_msg.map_or(at, |m| m.max(at));
+                if since.elapsed() >= t.quiet || at.elapsed() >= t.close_max {
+                    break Ok("finished");
+                }
+            }
+        }
+        match sock.recv() {
+            Ok(Recv::Text(m)) => {
+                last_msg = Some(Instant::now());
+                match transcript.message(&m) {
+                    Some(Event::Phrase(p)) => {
+                        pieces += 1;
+                        let _ = tx.send(WorkerMsg::Piece(p));
+                    }
+                    Some(Event::ServerError(e)) => tracing::warn!("claude speech-to-text reported an error: {e}"),
+                    None => {}
+                }
+            }
+            Ok(Recv::Nothing) => {}
+            Ok(Recv::Closed) if closed_at.is_some() => break Ok("closed by the server"),
+            Ok(Recv::Closed) => failure = Some("the server closed the connection".into()),
+            Err(_) if closed_at.is_some() => break Ok("connection ended"),
+            Err(e) => failure = Some(e),
+        }
+    };
+    if let Some(p) = transcript.finish() {
+        pieces += 1;
+        let _ = tx.send(WorkerMsg::Piece(p));
+    }
+    sock.close();
+    let secs = samples_sent as f32 / 16_000.0;
+    match how {
+        Ok(why) => {
+            tracing::info!("claude dictation: {secs:.1} s of audio, {pieces} phrases, {why}");
+            let _ = tx.send(WorkerMsg::Done(Ok(pieces)));
+        }
+        Err(detail) => {
+            tracing::warn!("claude dictation: {secs:.1} s of audio, {pieces} phrases, dropped: {detail}");
+            let _ = tx.send(if pieces > 0 {
+                WorkerMsg::Dropped(DROPPED.into())
+            } else {
+                WorkerMsg::Done(Err(format!("The connection to Claude dropped ({detail}).")))
+            });
+        }
+    }
+}
+
+/// How a dictation ends once its text is in: the collected text to paste, or
+/// nothing more when it was all pasted live.
+fn ending(pieces: &[String], live_pasted: bool) -> Input {
+    let text = join_pieces(pieces);
+    if text.is_empty() && live_pasted { Input::Finished } else { Input::TranscriptReady(text) }
+}
+
 /// Hold-to-talk and hands-free dictation: keys in, text pasted out. Driven by `poll`.
 pub struct Dictation {
     cfg: Config,
@@ -274,6 +477,13 @@ pub struct Dictation {
     warm: Option<WarmMic>,
     /// When the last dictation ended (`mic_ready = "recent"`); a tap (Ctrl+C) is not one.
     last_dictation: Option<Instant>,
+    /// Claude engine: set once the press is a dictation, so the worker may connect.
+    confirmed: Option<Arc<AtomicBool>>,
+    /// Claude engine: renews the sign-in before a dictation needs it.
+    refresher: crate::claude_auth::Refresher,
+    /// Claude engine: the stream broke while still listening; the capture is
+    /// being finished and the text so far is pasted (`ending`).
+    stream_dropped: bool,
 }
 
 impl Dictation {
@@ -319,6 +529,9 @@ impl Dictation {
             noise_floor: None,
             warm: None,
             last_dictation: None,
+            confirmed: None,
+            refresher: crate::claude_auth::Refresher::new(),
+            stream_dropped: false,
         };
         match Overlay::new() {
             Ok(o) => d.overlay = Some(o),
@@ -350,6 +563,16 @@ impl Dictation {
             }
         } else if !wanted {
             self.raw = None;
+        }
+        if wanted {
+            self.refresh_claude_sign_in();
+        }
+    }
+
+    /// Claude engine: checks the sign-in in the background, renewing it when it expires soon.
+    fn refresh_claude_sign_in(&self) {
+        if self.uses_claude() {
+            self.refresher.poke(crate::claude_auth::resolve_dir(&self.cfg.claude));
         }
     }
 
@@ -386,6 +609,8 @@ impl Dictation {
         }
         self.pieces.clear();
         self.fallback = None;
+        self.confirmed = None;
+        self.stream_dropped = false;
     }
 
     fn spawn_work(&mut self, name: &str, run: impl FnOnce(Arc<AtomicBool>, Sender<WorkerMsg>) + Send + 'static) {
@@ -449,8 +674,18 @@ impl Dictation {
                 WorkerMsg::Done(Ok(_)) => {
                     self.work = None;
                     self.fallback = None;
-                    let text = join_pieces(&std::mem::take(&mut self.pieces));
-                    self.queue.push_back(if text.is_empty() && self.live_pasted { Input::Finished } else { Input::TranscriptReady(text) });
+                    self.queue.push_back(ending(&std::mem::take(&mut self.pieces), self.live_pasted));
+                }
+                WorkerMsg::Dropped(message) => {
+                    // The text so far is kept and pasted; the rest of the speech is lost.
+                    self.notices.push(message);
+                    self.work = None;
+                    if self.capture.is_some() {
+                        self.stream_dropped = true;
+                        self.queue.push_back(Input::StreamEnded);
+                    } else {
+                        self.queue.push_back(ending(&std::mem::take(&mut self.pieces), self.live_pasted));
+                    }
                 }
                 WorkerMsg::Done(Err(e)) => {
                     self.cancel_work();
@@ -523,6 +758,9 @@ impl Dictation {
     }
 
     fn on_gesture(&mut self, g: Gesture) {
+        if g == Gesture::Pressed {
+            self.refresh_claude_sign_in();
+        }
         if g == Gesture::ShowOverlay {
             // The hold key is down and it is a hold: keep Alt/Win's release from opening a menu.
             let (hold, _) = keys_from_config(&self.cfg.dictation);
@@ -537,8 +775,12 @@ impl Dictation {
         self.cfg.dictation.engine == config::DictationEngine::Api
     }
 
+    fn uses_claude(&self) -> bool {
+        self.cfg.dictation.engine == config::DictationEngine::Claude
+    }
+
     fn ensure_server(&mut self, env: &Env) {
-        if !self.uses_api() && env.service == ServiceState::Down {
+        if !self.uses_api() && !self.uses_claude() && env.service == ServiceState::Down {
             if let Err(e) = env.speech.start(env.transcriber_dir, None) {
                 self.notices.push(e);
             }
@@ -554,22 +796,34 @@ impl Dictation {
                 self.live_pasted = false;
                 self.hands_free = false;
                 // Without `api_phrases` the API gets the whole clip at the end: no phrases, no stream worker.
+                // Claude gets the live frames instead of phrases (its server cuts the phrases).
+                let claude = self.uses_claude();
                 let (phrases_tx, phrases) = mpsc::channel();
-                let phrases_tx = (!self.uses_api() || self.cfg.dictation.api_phrases).then_some(phrases_tx);
+                let phrases_tx = (!claude && (!self.uses_api() || self.cfg.dictation.api_phrases)).then_some(phrases_tx);
                 let streaming = phrases_tx.is_some();
+                let (frames_tx, frames) = mpsc::channel();
+                let frames_tx = claude.then_some(frames_tx);
                 if self.cfg.dictation.mic_ready != MicReady::Off && self.warm.is_none() && self.raw.is_some() {
                     // "recent" after a quiet spell: opened now (this dictation may still lose
                     // its first moment) and kept for the next ones.
                     self.warm = Some(WarmMic::open(&self.cfg.mic_device));
                 }
                 let started = match &self.warm {
-                    Some(w) => Capture::start_warm(&self.cfg, Local::now(), w, phrases_tx, self.noise_floor),
-                    None => Capture::start(&self.cfg, Local::now(), phrases_tx, self.noise_floor),
+                    Some(w) => Capture::start_warm(&self.cfg, Local::now(), w, phrases_tx, frames_tx, self.noise_floor),
+                    None => Capture::start(&self.cfg, Local::now(), phrases_tx, frames_tx, self.noise_floor),
                 };
                 match started {
                     Ok(c) => {
                         self.capture = Some(c);
-                        if streaming {
+                        if claude {
+                            let confirmed = Arc::new(AtomicBool::new(false));
+                            self.confirmed = Some(confirmed.clone());
+                            let dir = crate::claude_auth::resolve_dir(&self.cfg.claude);
+                            let open: Opener = Box::new(move |deadline, cancel: &AtomicBool| claude_stt::open(&dir, deadline, cancel));
+                            self.spawn_work("dictation-claude", move |cancel, tx| {
+                                claude_worker(open, frames, confirmed, cancel, tx, ClaudeTimings::REAL)
+                            });
+                        } else if streaming {
                             let bitrate_bps = self.cfg.bitrate_kbps as i32 * 1000;
                             if self.uses_api() {
                                 let api = self.cfg.speech_api.clone();
@@ -580,6 +834,11 @@ impl Dictation {
                         }
                     }
                     Err(e) => self.queue.push_back(Input::CaptureFailed(format!("Could not start the microphone: {e}"))),
+                }
+            }
+            Action::Confirm => {
+                if let Some(c) = &self.confirmed {
+                    c.store(true, Ordering::SeqCst);
                 }
             }
             Action::EnsureServer => self.ensure_server(env),
@@ -621,6 +880,10 @@ impl Dictation {
             self.queue.push_back(Input::TranscriptFailed("There was no recording to transcribe.".into()));
             return;
         };
+        if self.uses_claude() {
+            self.finish_claude(capture);
+            return;
+        }
         self.ensure_server(env);
         match capture.finish(self.cfg.dictation.keep_audio) {
             Ok(Some(clip)) => {
@@ -636,6 +899,34 @@ impl Dictation {
                 let phase = if self.uses_api() || env.service == ServiceState::Up { Phase::Transcribing } else { Phase::Starting };
                 if let Some(o) = &mut self.overlay {
                     o.show(phase);
+                }
+            }
+            Ok(None) => {
+                self.cancel_work();
+                self.queue.push_back(Input::TranscriptReady(String::new()));
+            }
+            Err(e) => {
+                self.cancel_work();
+                self.queue.push_back(Input::TranscriptFailed(format!("Could not save the dictation: {e}")));
+            }
+        }
+    }
+
+    /// Claude engine: the server heard everything already; stopping the capture
+    /// closes the frames, and the worker closes the stream and sends the rest.
+    fn finish_claude(&mut self, capture: Capture) {
+        let result = capture.finish(self.cfg.dictation.keep_audio);
+        if self.work.is_none() {
+            // The stream broke while listening (`stream_dropped`): paste what came.
+            self.stream_dropped = false;
+            self.confirmed = None;
+            self.queue.push_back(ending(&std::mem::take(&mut self.pieces), self.live_pasted));
+            return;
+        }
+        match result {
+            Ok(Some(_)) => {
+                if let Some(o) = &mut self.overlay {
+                    o.show(Phase::Transcribing);
                 }
             }
             Ok(None) => {
@@ -723,7 +1014,7 @@ mod tests {
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
-        let api = config::SpeechApi { base_url: format!("http://127.0.0.1:{port}/v1"), api_key: String::new(), model: "m".into() };
+        let api = config::SpeechApi { base_url: format!("http://127.0.0.1:{port}/v1"), api_key: String::new(), model: "m".into(), language: String::new() };
         (api, hits)
     }
 
@@ -817,7 +1108,7 @@ mod tests {
         cfg.output_dir = dir.path().to_path_buf();
         let (mut prod, cons) = ringbuf::HeapRb::<f32>::new(48_000 * 2).split();
         let (phrases_tx, phrases) = mpsc::channel();
-        let cap = Capture::from_ring(&cfg, Local::now(), cons, Some(phrases_tx)).unwrap();
+        let cap = Capture::from_ring(&cfg, Local::now(), cons, Some(phrases_tx), None).unwrap();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker = std::thread::spawn(move || stream_worker(phrases, 24_000, cancel, tx));
@@ -835,6 +1126,7 @@ mod tests {
                     assert!(r.is_ok());
                     true
                 }
+                Ok(WorkerMsg::Dropped(m)) => panic!("{m}"),
                 Ok(WorkerMsg::Phase(_)) | Err(_) => false,
             }
         };
@@ -848,6 +1140,297 @@ mod tests {
         worker.join().unwrap();
         println!("TEXT {:?}", join_pieces(&texts));
         assert!(!join_pieces(&texts).is_empty());
+    }
+
+    mod claude {
+        use super::super::*;
+        use claude_stt::{Recv, SttSocket};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Log {
+            texts: Vec<String>,
+            audio: Vec<u8>,
+            closed: bool,
+        }
+
+        /// Plays `script` (then `Nothing`, or a `Metadata` message every `every`), records what is sent.
+        struct FakeSocket {
+            log: Arc<Mutex<Log>>,
+            script: VecDeque<Recv>,
+            every: Option<Duration>,
+            last: Instant,
+        }
+
+        impl SttSocket for FakeSocket {
+            fn send_text(&mut self, s: &str) -> Result<(), String> {
+                self.log.lock().unwrap().texts.push(s.to_string());
+                Ok(())
+            }
+            fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+                self.log.lock().unwrap().audio.extend_from_slice(pcm);
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<Recv, String> {
+                if let Some(r) = self.script.pop_front() {
+                    return Ok(r);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                if let Some(every) = self.every
+                    && self.last.elapsed() >= every
+                {
+                    self.last = Instant::now();
+                    return Ok(Recv::Text(r#"{"type":"Metadata"}"#.into()));
+                }
+                Ok(Recv::Nothing)
+            }
+            fn close(&mut self) {
+                self.log.lock().unwrap().closed = true;
+            }
+        }
+
+        const FAST: ClaudeTimings = ClaudeTimings {
+            quiet: Duration::from_millis(50),
+            close_max: Duration::from_millis(500),
+            keepalive: Duration::from_millis(100),
+            token_wait: Duration::from_secs(1),
+        };
+
+        fn text(t: &str) -> Recv {
+            Recv::Text(format!(r#"{{"type":"TranscriptText","data":"{t}"}}"#))
+        }
+
+        fn endpoint() -> Recv {
+            Recv::Text(r#"{"type":"TranscriptEndpoint"}"#.into())
+        }
+
+        struct Run {
+            log: Arc<Mutex<Log>>,
+            opened: Arc<AtomicBool>,
+            frames: Option<Sender<Vec<f32>>>,
+            confirmed: Arc<AtomicBool>,
+            cancel: Arc<AtomicBool>,
+            rx: Receiver<WorkerMsg>,
+            worker: std::thread::JoinHandle<()>,
+        }
+
+        /// Starts `claude_worker` with a fake socket (or `fail` as the opener's error).
+        fn start(script: Vec<Recv>, every: Option<Duration>, fail: Option<&str>, cancel_on_open: bool) -> Run {
+            let log = Arc::new(Mutex::new(Log::default()));
+            let opened = Arc::new(AtomicBool::new(false));
+            let (frames_tx, frames) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            let confirmed = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (l, o, f) = (log.clone(), opened.clone(), fail.map(str::to_string));
+            let open: Opener = Box::new(move |_deadline, cancel: &AtomicBool| {
+                o.store(true, Ordering::SeqCst);
+                if cancel_on_open {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                match f {
+                    Some(e) => Err(e),
+                    None => Ok(Box::new(FakeSocket { log: l, script: script.into(), every, last: Instant::now() }) as Box<dyn SttSocket>),
+                }
+            });
+            let (c, k) = (confirmed.clone(), cancel.clone());
+            let worker = std::thread::spawn(move || claude_worker(open, frames, c, k, tx, FAST));
+            Run { log, opened, frames: Some(frames_tx), confirmed, cancel, rx, worker }
+        }
+
+        fn frame(i: usize) -> Vec<f32> {
+            (0..960).map(|n| 0.3 * ((i * 960 + n) as f32 * 0.05).sin()).collect()
+        }
+
+        impl Run {
+            fn send(&self, n: std::ops::Range<usize>) {
+                for i in n {
+                    self.frames.as_ref().unwrap().send(frame(i)).unwrap();
+                }
+            }
+            fn release(&mut self) {
+                self.frames = None;
+            }
+            fn msgs(self) -> (Vec<WorkerMsg>, Arc<Mutex<Log>>, bool) {
+                self.worker.join().unwrap();
+                (self.rx.try_iter().collect(), self.log, self.opened.load(Ordering::SeqCst))
+            }
+        }
+
+        fn pieces(msgs: &[WorkerMsg]) -> Vec<String> {
+            msgs.iter().filter_map(|m| if let WorkerMsg::Piece(p) = m { Some(p.clone()) } else { None }).collect()
+        }
+
+        #[test]
+        fn a_tap_never_connects() {
+            let mut r = start(vec![], None, None, false);
+            r.send(0..5);
+            r.cancel.store(true, Ordering::SeqCst); // DiscardCapture: cancel_work first...
+            r.release(); // ...then the capture stops
+            let (msgs, log, opened) = r.msgs();
+            assert!(!opened);
+            assert!(msgs.is_empty());
+            assert!(log.lock().unwrap().texts.is_empty());
+        }
+
+        #[test]
+        fn finishing_without_confirm_still_connects() {
+            let mut r = start(vec![], None, None, false);
+            r.send(0..5);
+            r.release();
+            let (msgs, log, opened) = r.msgs();
+            assert!(opened);
+            let log = log.lock().unwrap();
+            assert!(!log.audio.is_empty());
+            assert!(log.texts.iter().any(|t| t.contains("CloseStream")));
+            assert!(log.closed);
+            assert!(matches!(msgs.last(), Some(WorkerMsg::Done(Ok(_)))));
+        }
+
+        #[test]
+        fn audio_buffered_before_confirm_is_sent_first_in_order() {
+            let mut r = start(vec![], None, None, false);
+            r.send(0..5);
+            std::thread::sleep(Duration::from_millis(60));
+            r.confirmed.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(60));
+            r.send(5..10);
+            r.release();
+            let (_, log, _) = r.msgs();
+            let all: Vec<f32> = (0..10).flat_map(frame).collect();
+            let want: Vec<u8> = crate::audio::extract::Decimator::new().push(&all).iter().flat_map(|s| s.to_le_bytes()).collect();
+            let log = log.lock().unwrap();
+            assert_eq!(log.audio, want);
+            assert_eq!(log.texts[0], r#"{"type":"KeepAlive"}"#);
+        }
+
+        #[test]
+        fn endpoints_become_pieces_in_order() {
+            let mut r = start(vec![text("one"), endpoint(), text("two"), endpoint(), text("three")], None, None, false);
+            r.confirmed.store(true, Ordering::SeqCst);
+            r.send(0..3);
+            r.release();
+            let (msgs, _, _) = r.msgs();
+            assert_eq!(pieces(&msgs), ["one", "two", "three"]);
+            assert_eq!(msgs.last(), Some(&WorkerMsg::Done(Ok(3))));
+        }
+
+        #[test]
+        fn server_error_messages_do_not_end_the_stream() {
+            let err = Recv::Text(r#"{"type":"TranscriptError","description":"x"}"#.into());
+            let mut r = start(vec![err, text("one"), endpoint()], None, None, false);
+            r.confirmed.store(true, Ordering::SeqCst);
+            r.send(0..3);
+            std::thread::sleep(Duration::from_millis(50));
+            r.release();
+            let (msgs, _, _) = r.msgs();
+            assert_eq!(pieces(&msgs), ["one"]);
+            assert_eq!(msgs.last(), Some(&WorkerMsg::Done(Ok(1))));
+        }
+
+        #[test]
+        fn a_drop_after_text_reports_dropped_not_error() {
+            let r = start(vec![text("one"), endpoint(), Recv::Closed], None, None, false);
+            r.confirmed.store(true, Ordering::SeqCst);
+            r.send(0..3);
+            // The key is still held: the frames channel stays open.
+            let (msgs, _, _) = {
+                let Run { log, opened, frames, rx, worker, .. } = r;
+                worker.join().unwrap();
+                drop(frames);
+                (rx.try_iter().collect::<Vec<_>>(), log, opened)
+            };
+            assert_eq!(pieces(&msgs), ["one"]);
+            assert!(matches!(msgs.last(), Some(WorkerMsg::Dropped(m)) if m.contains("rest wasn't transcribed")), "{msgs:?}");
+            assert!(!msgs.iter().any(|m| matches!(m, WorkerMsg::Done(_))));
+        }
+
+        #[test]
+        fn a_drop_before_any_text_is_an_error() {
+            let r = start(vec![Recv::Closed], None, None, false);
+            r.confirmed.store(true, Ordering::SeqCst);
+            let Run { frames, rx, worker, .. } = r;
+            worker.join().unwrap();
+            drop(frames);
+            let msgs: Vec<_> = rx.try_iter().collect();
+            assert!(matches!(msgs.last(), Some(WorkerMsg::Done(Err(e))) if e.contains("dropped")), "{msgs:?}");
+            assert!(!msgs.iter().any(|m| matches!(m, WorkerMsg::Dropped(_))));
+        }
+
+        #[test]
+        fn open_failure_is_the_error() {
+            let mut r = start(vec![], None, Some("Not signed in to Claude Code in C:\\x."), false);
+            r.confirmed.store(true, Ordering::SeqCst);
+            r.release();
+            let (msgs, _, _) = r.msgs();
+            assert_eq!(msgs, vec![WorkerMsg::Done(Err("Not signed in to Claude Code in C:\\x.".into()))]);
+        }
+
+        #[test]
+        fn cancel_during_connect_sends_nothing() {
+            let mut r = start(vec![text("one"), endpoint()], None, None, true);
+            r.send(0..5);
+            r.confirmed.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            r.release();
+            let (msgs, log, opened) = r.msgs();
+            assert!(opened);
+            let log = log.lock().unwrap();
+            assert!(log.texts.is_empty() && log.audio.is_empty(), "{:?}", log.texts);
+            assert!(log.closed);
+            assert!(msgs.is_empty(), "{msgs:?}");
+        }
+
+        #[test]
+        fn finishes_when_the_server_goes_quiet_or_at_close_max() {
+            let mut r = start(vec![], None, None, false);
+            r.confirmed.store(true, Ordering::SeqCst);
+            r.send(0..3);
+            let t = Instant::now();
+            r.release();
+            let (msgs, _, _) = r.msgs();
+            assert!(t.elapsed() < Duration::from_millis(400), "quiet: {:?}", t.elapsed());
+            assert_eq!(msgs.last(), Some(&WorkerMsg::Done(Ok(0))));
+
+            let mut r = start(vec![], Some(Duration::from_millis(30)), None, false);
+            r.confirmed.store(true, Ordering::SeqCst);
+            r.send(0..3);
+            let t = Instant::now();
+            r.release();
+            let (msgs, _, _) = r.msgs();
+            let took = t.elapsed();
+            assert!(took >= Duration::from_millis(480) && took < Duration::from_millis(900), "close_max: {took:?}");
+            assert_eq!(msgs.last(), Some(&WorkerMsg::Done(Ok(0))));
+        }
+
+        #[test]
+        fn keepalive_is_sent_while_streaming() {
+            let mut r = start(vec![], None, None, false);
+            r.confirmed.store(true, Ordering::SeqCst);
+            r.send(0..1);
+            std::thread::sleep(Duration::from_millis(350));
+            r.release();
+            let (_, log, _) = r.msgs();
+            let n = log.lock().unwrap().texts.iter().filter(|t| t.contains("KeepAlive")).count();
+            assert!(n >= 3, "{n}");
+        }
+
+        #[test]
+        fn closing_shows_transcribing() {
+            let mut r = start(vec![], None, None, false);
+            r.confirmed.store(true, Ordering::SeqCst);
+            r.send(0..2);
+            r.release();
+            let (msgs, _, _) = r.msgs();
+            assert!(msgs.contains(&WorkerMsg::Phase(Phase::Transcribing)));
+        }
+    }
+
+    #[test]
+    fn after_a_drop_the_collected_text_is_kept() {
+        assert_eq!(ending(&["a".into(), "b".into()], false), Input::TranscriptReady("a b".into()));
+        assert_eq!(ending(&[], true), Input::Finished);
+        assert_eq!(ending(&[], false), Input::TranscriptReady(String::new()));
     }
 
     #[test]

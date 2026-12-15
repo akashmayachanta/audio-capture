@@ -700,6 +700,40 @@ mod tests {
     }
 
     #[test]
+    fn claude_test_without_a_sign_in_fails_without_a_token_in_the_reply() {
+        let host = FakeHost::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"sk-ant-secret","expiresAt":1}}"#).unwrap();
+        let body = format!(r#"{{"config_dir":{}}}"#, serde_json::to_string(dir.path()).unwrap());
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/claude/test"), &body));
+        assert_eq!(r.status(), 200);
+        let text = String::from_utf8_lossy(r.body()).to_string();
+        assert!(!text.contains("sk-ant-secret"), "{text}");
+        assert_eq!(json(&r)["ok"], false);
+    }
+
+    #[test]
+    fn claude_test_trims_a_pasted_folder() {
+        let host = FakeHost::new();
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/claude/test"), r#"{"config_dir":" \"C:\\nope-audcap\\\" "}"#));
+        let v = json(&r);
+        assert_eq!(v["ok"], false);
+        assert!(v["text"].as_str().unwrap().contains(r"C:\nope-audcap."), "{v}");
+    }
+
+    #[test]
+    fn claude_info_gives_the_default_folder() {
+        let host = FakeHost::new();
+        let v = json(&handle(&host, &req("GET", &format!("{BASE}/api/claude"), "")));
+        assert!(!v["default_dir"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_tray_server_does_not_route_claude() {
+        assert!(!crate::web_api::server::ROUTES.iter().any(|r| r.starts_with("claude")));
+    }
+
+    #[test]
     fn speech_jobs_use_the_hosts_queue_or_are_forwarded() {
         struct JobHost(FakeHost, crate::speech_api::Jobs);
         impl Host for JobHost {

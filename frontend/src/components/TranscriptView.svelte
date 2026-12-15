@@ -1,7 +1,7 @@
 <script lang="ts">
   import { local } from '../lib/api'
   import { fmtTime } from '../lib/format'
-  import { parseTranscript, type Transcript } from '../lib/transcript'
+  import { parseTranscript, transcriptMeta, type Transcript } from '../lib/transcript'
   import Icon from './Icon.svelte'
   import Segmented from './Segmented.svelte'
 
@@ -73,9 +73,7 @@
     if (current >= 0 && playing) rows[current]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
   })
 
-  const meta = $derived(
-    transcript ? [transcript.fields['Duration'] && `Duration ${transcript.fields['Duration']}`, transcript.fields['Transcribed with']].filter(Boolean).join(' · ') : '',
-  )
+  const meta = $derived(transcript ? transcriptMeta(transcript) : '')
 </script>
 
 {#if !transcribed}

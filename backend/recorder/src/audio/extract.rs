@@ -131,21 +131,70 @@ impl Drop for Decoder {
     }
 }
 
-/// Low-pass windowed-sinc FIR (cutoff 7 kHz) then every 3rd sample: 48 kHz -> 16 kHz.
-pub fn decimate(x: &[f32]) -> Vec<i16> {
-    const TAPS: usize = 63;
+const TAPS: usize = 63;
+
+/// Low-pass windowed-sinc FIR, cutoff 7 kHz at 48 kHz (symmetric, sums to 1).
+fn fir() -> [f32; TAPS] {
     let fc = 7000.0 / IN_RATE as f64;
     let mid = (TAPS / 2) as isize;
-    let mut h: Vec<f32> = (0..TAPS as isize)
-        .map(|i| {
-            let k = (i - mid) as f64;
-            let sinc = if k == 0.0 { 2.0 * fc } else { (2.0 * std::f64::consts::PI * fc * k).sin() / (std::f64::consts::PI * k) };
-            let w = 0.54 - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / (TAPS - 1) as f64).cos();
-            (sinc * w) as f32
-        })
-        .collect();
+    let mut h = [0f32; TAPS];
+    for (i, v) in h.iter_mut().enumerate() {
+        let k = (i as isize - mid) as f64;
+        let sinc = if k == 0.0 { 2.0 * fc } else { (2.0 * std::f64::consts::PI * fc * k).sin() / (std::f64::consts::PI * k) };
+        let w = 0.54 - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / (TAPS - 1) as f64).cos();
+        *v = (sinc * w) as f32;
+    }
     let sum: f32 = h.iter().sum();
     h.iter_mut().for_each(|v| *v /= sum);
+    h
+}
+
+fn to_i16(x: f32) -> i16 {
+    (x.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+/// `decimate` for a live stream: 48 kHz f32 in any chunk sizes, 16 kHz i16 out;
+/// the filter history is kept across calls, so chunked input gives exactly what
+/// one call would. Causal: output k is filtered over the 63 inputs ending at 3k + 2.
+pub struct Decimator {
+    h: [f32; TAPS],
+    /// The last `TAPS - 1` inputs (zeros before the start).
+    hist: Vec<f32>,
+    /// Inputs seen, mod 3.
+    phase: usize,
+}
+
+impl Default for Decimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Decimator {
+    pub fn new() -> Self {
+        Self { h: fir(), hist: vec![0.0; TAPS - 1], phase: 0 }
+    }
+
+    pub fn push(&mut self, x: &[f32]) -> Vec<i16> {
+        let mut buf = std::mem::take(&mut self.hist);
+        buf.extend_from_slice(x);
+        let mut out = Vec::with_capacity(x.len() / DECIMATE + 1);
+        for i in 0..x.len() {
+            self.phase = (self.phase + 1) % DECIMATE;
+            if self.phase == 0 {
+                let win = &buf[i..i + TAPS];
+                out.push(to_i16(win.iter().zip(&self.h).map(|(a, b)| a * b).sum()));
+            }
+        }
+        self.hist = buf.split_off(buf.len() - (TAPS - 1));
+        out
+    }
+}
+
+/// Low-pass FIR (`fir`) then every 3rd sample: 48 kHz -> 16 kHz.
+pub fn decimate(x: &[f32]) -> Vec<i16> {
+    let h = fir();
+    let mid = (TAPS / 2) as isize;
     (0..x.len() / DECIMATE)
         .map(|k| {
             let c = (k * DECIMATE) as isize;
@@ -156,7 +205,7 @@ pub fn decimate(x: &[f32]) -> Vec<i16> {
                     acc += tap * x[idx as usize];
                 }
             }
-            (acc.clamp(-1.0, 1.0) * 32767.0).round() as i16
+            to_i16(acc)
         })
         .collect()
 }
@@ -265,5 +314,25 @@ mod tests {
         let tone = |f: f32| (0..48_000).map(|i| 0.5 * (2.0 * std::f32::consts::PI * f * i as f32 / 48_000.0).sin()).collect::<Vec<_>>();
         assert!(rms(&decimate(&tone(1000.0))[100..15_900]) > 0.3);
         assert!(rms(&decimate(&tone(12_000.0))[100..15_900]) < 0.02, "would alias to 4 kHz");
+    }
+
+    #[test]
+    fn decimator_chunked_equals_whole() {
+        let x: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let whole = Decimator::new().push(&x);
+        let mut d = Decimator::new();
+        let chunked: Vec<i16> = x.chunks(960).flat_map(|c| d.push(c)).collect();
+        assert_eq!(whole, chunked);
+        assert_eq!(whole.len(), 1600);
+        let mut odd = Decimator::new();
+        let ragged: Vec<i16> = x.chunks(7).flat_map(|c| odd.push(c)).collect();
+        assert_eq!(whole, ragged, "chunks that are not multiples of 3");
+    }
+
+    #[test]
+    fn decimator_keeps_low_tones_and_drops_high_ones() {
+        let tone = |f: f32| (0..48_000).map(|i| 0.5 * (2.0 * std::f32::consts::PI * f * i as f32 / 48_000.0).sin()).collect::<Vec<_>>();
+        assert!(rms(&Decimator::new().push(&tone(440.0))[100..15_900]) > 0.3);
+        assert!(rms(&Decimator::new().push(&tone(12_000.0))[100..15_900]) < 0.02, "would alias to 4 kHz");
     }
 }

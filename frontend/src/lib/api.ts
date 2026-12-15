@@ -7,7 +7,7 @@ import type { Launch } from './service'
 export type CaptureMode = 'both' | 'mic' | 'system'
 
 /** backend/recorder/src/config.rs `SpeechApi`: an OpenAI-compatible speech-to-text API. */
-export type SpeechApi = { base_url: string; api_key: string; model: string }
+export type SpeechApi = { base_url: string; api_key: string; model: string; /** e.g. `en`; empty = the server detects it */ language: string }
 export type PasteMode = 'live' | 'end'
 export type DictationEngine = 'local' | 'api'
 export type MicReady = 'off' | 'recent' | 'always'

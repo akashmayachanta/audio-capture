@@ -28,6 +28,10 @@ use crate::web_api::files::{self, RecordingJson};
 
 const PIECE_SECS: f64 = 600.0;
 const SLICE_SECS: usize = 30;
+/// One request per part of a piece (cut at a pause), so the progress moves every half minute or so.
+const PART_SECS: usize = 120;
+/// Where to look for that pause: the last seconds before `PART_SECS`.
+const PAUSE_SEARCH_SECS: usize = 20;
 /// 16-bit peak below this (about -36 dBFS) = nothing said; not sent.
 const SILENCE_PEAK: i16 = 500;
 /// Segments the model itself rates as not speech are dropped (Whisper invents text on noise).
@@ -128,6 +132,9 @@ fn transcribe_wav_with(cfg: &SpeechApi, wav: &[u8], segments: bool, timeout: Dur
     if segments {
         fields.push(("timestamp_granularities[]", "segment"));
     }
+    if !cfg.language.is_empty() {
+        fields.push(("language", cfg.language.as_str()));
+    }
     fields.extend(extra.iter().copied().filter(|(_, v)| !v.is_empty()));
     let body = multipart(&boundary, &fields, "audio.wav", "audio/wav", wav);
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into();
@@ -210,6 +217,11 @@ fn duration(secs: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+/// The header field saying how long the job took (from Transcribe to the transcript written).
+fn took_field(elapsed: Duration) -> (&'static str, String) {
+    ("Transcription time", duration(elapsed.as_secs_f64()))
+}
+
 fn clock(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
@@ -228,9 +240,9 @@ fn host_of(cfg: &SpeechApi) -> &str {
 }
 
 /// Same layout as the transcriber's `app/markdown.py` (the frontend's `transcript.ts` reads it).
-pub fn to_markdown(rec: &RecordingJson, duration_secs: f64, cfg: &SpeechApi, lines: &[Line]) -> String {
+pub fn to_markdown(rec: &RecordingJson, duration_secs: f64, cfg: &SpeechApi, fields: &[(&str, String)], lines: &[Line]) -> String {
     let engine = format!("{} on {} (speech API)", cfg.model, host_of(cfg));
-    to_markdown_with(rec, duration_secs, &engine, &[], lines)
+    to_markdown_with(rec, duration_secs, &engine, fields, lines)
 }
 
 /// `to_markdown` with the engine named by the caller and extra header fields after it.
@@ -264,6 +276,28 @@ fn silent(samples: &[i16]) -> bool {
 /// `(offset secs, samples)` slices of a piece.
 fn slices(samples: &[i16], secs: usize) -> Vec<(f64, &[i16])> {
     samples.chunks(secs * OUT_RATE as usize).enumerate().map(|(i, c)| ((i * secs) as f64, c)).collect()
+}
+
+/// `(offset secs, samples)` parts of at most `max_secs`, each cut at the quietest 20 ms frame of
+/// its last `search_secs` (a pause, so no word is split). Small requests let the progress move
+/// while a long piece is transcribed; the server is as fast on 2-minute parts as on 10 minutes.
+fn parts_at_pauses(samples: &[i16], max_secs: usize, search_secs: usize) -> Vec<(f64, &[i16])> {
+    let rate = OUT_RATE as usize;
+    let frame = rate / 50;
+    let (max, search) = (max_secs * rate, search_secs.min(max_secs) * rate);
+    let energy = |at: usize| samples[at..(at + frame).min(samples.len())].iter().map(|s| s.unsigned_abs() as u64).sum::<u64>();
+    let mut parts = Vec::new();
+    let mut pos = 0;
+    while pos < samples.len() {
+        let end = if samples.len() - pos <= max {
+            samples.len()
+        } else {
+            ((pos + max - search).max(pos + frame)..=pos + max).step_by(frame).min_by_key(|&at| energy(at)).unwrap_or(pos + max)
+        };
+        parts.push((pos as f64 / rate as f64, &samples[pos..end]));
+        pos = end;
+    }
+    parts
 }
 
 // ── Jobs ─────────────────────────────────────────────────────────────────────
@@ -432,11 +466,12 @@ pub fn run(root: &Path, rec_id: &str, cfg: &SpeechApi, cancel: &AtomicBool, upda
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
+    let t0 = Instant::now();
     update("Connecting to the speech API", None);
     if meeting_server(cfg)? {
-        run_meeting(&path, &rec, cfg, cancel, update)
+        run_meeting(&path, &rec, cfg, t0, cancel, update)
     } else {
-        run_pieces(&path, &rec, cfg, cancel, update)
+        run_pieces(&path, &rec, cfg, t0, cancel, update)
     }
 }
 
@@ -489,7 +524,7 @@ fn meeting_call(agent: &ureq::Agent, method: &str, url: &str, auth: &str) -> Res
 
 /// The whole recording to Whisper Max's `/v1/meetings`; follows the job, writes the `.md` from its
 /// segments, then deletes the job (and with it the server's copy of the audio).
-fn run_meeting(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, cancel: &AtomicBool, update: &dyn Fn(&str, Option<f64>)) -> Result<(), String> {
+fn run_meeting(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, t0: Instant, cancel: &AtomicBool, update: &dyn Fn(&str, Option<f64>)) -> Result<(), String> {
     let base = cfg.base_url.trim_end_matches('/');
     let auth = format!("Bearer {}", cfg.api_key);
     let bytes = std::fs::read(path).map_err(|e| format!("could not open the recording: {e}"))?;
@@ -554,7 +589,7 @@ fn run_meeting(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, cancel: &Atomi
             (!text.is_empty()).then(|| (s["start"].as_f64().unwrap_or(0.0), s["label"].as_str().unwrap_or("Others").to_string(), text.to_string()))
         })
         .collect();
-    let mut fields: Vec<(&str, String)> = Vec::new();
+    let mut fields: Vec<(&str, String)> = vec![took_field(t0.elapsed())];
     let speakers: Vec<&str> = job["speakers"].as_array().map(|a| a.iter().filter_map(|s| s["label"].as_str()).collect()).unwrap_or_default();
     if !speakers.is_empty() {
         fields.push(("Speakers", speakers.join(", ")));
@@ -581,7 +616,7 @@ fn run_meeting(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, cancel: &Atomi
 }
 
 /// Each channel in 10-minute pieces to `/audio/transcriptions` (any OpenAI-compatible API).
-fn run_pieces(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, cancel: &AtomicBool, update: &dyn Fn(&str, Option<f64>)) -> Result<(), String> {
+fn run_pieces(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, t0: Instant, cancel: &AtomicBool, update: &dyn Fn(&str, Option<f64>)) -> Result<(), String> {
     let speakers = if rec.speakers.is_empty() { vec!["me", "others"] } else { rec.speakers.clone() };
     let check = || if cancel.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { Ok(()) };
     let mut use_segments = true;
@@ -599,13 +634,15 @@ fn run_pieces(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, cancel: &Atomic
             if piece.samples.is_empty() {
                 break;
             }
-            let mut parts = if use_segments { vec![(0.0, &piece.samples[..])] } else { slices(&piece.samples, SLICE_SECS) };
+            let mut parts = if use_segments { parts_at_pauses(&piece.samples, PART_SECS, PAUSE_SEARCH_SECS) } else { slices(&piece.samples, SLICE_SECS) };
             let mut i = 0;
             while i < parts.len() {
                 let (offset, samples) = parts[i];
                 i += 1;
                 check()?;
+                let progress = ((ch as f64 + ((start + offset + samples.len() as f64 / OUT_RATE as f64) / total.max(1.0)).min(1.0)) / speakers.len() as f64).min(0.99);
                 if silent(samples) {
+                    update(&format!("{who}: skipping silence"), Some(progress));
                     continue;
                 }
                 update(&format!("{who}: transcribing {}", clock(start + offset)), None);
@@ -619,8 +656,7 @@ fn run_pieces(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, cancel: &Atomic
                     }
                     Err(e) => return Err(e.to_string()),
                 }
-                let done = (start + offset + samples.len() as f64 / OUT_RATE as f64) / total.max(1.0);
-                update(&format!("{who}: transcribing"), Some(((ch as f64 + done.min(1.0)) / speakers.len() as f64).min(0.99)));
+                update(&format!("{who}: transcribing"), Some(progress));
             }
             start += PIECE_SECS;
             if start >= piece.total_secs {
@@ -632,7 +668,7 @@ fn run_pieces(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, cancel: &Atomic
     update("Saving", Some(0.99));
     let order = |w: &str| if w == "Me" { 0 } else { 1 };
     lines.sort_by(|a, b| a.0.total_cmp(&b.0).then(order(&a.1).cmp(&order(&b.1))));
-    write_md(path, to_markdown(rec, total, cfg, &lines))
+    write_md(path, to_markdown(rec, total, cfg, &[took_field(t0.elapsed())], &lines))
 }
 
 #[cfg(test)]
@@ -643,7 +679,7 @@ mod tests {
     use std::net::TcpListener;
 
     fn cfg(base: &str) -> SpeechApi {
-        SpeechApi { base_url: base.into(), api_key: "sk-test".into(), model: "whisper-1".into() }
+        SpeechApi { base_url: base.into(), api_key: "sk-test".into(), model: "whisper-1".into(), language: String::new() }
     }
 
     #[test]
@@ -690,14 +726,35 @@ mod tests {
             transcribed: false,
             transcript_mtime: None,
         };
-        let md = to_markdown(&rec, 65.0, &cfg("https://api.openai.com/v1"), &[(1.0, "Me".into(), "hello  there".into()), (3725.0, "Others".into(), "hi".into())]);
+        let md = to_markdown(&rec, 65.0, &cfg("https://api.openai.com/v1"), &[], &[(1.0, "Me".into(), "hello  there".into()), (3725.0, "Others".into(), "hi".into())]);
         assert_eq!(
             md,
             "# Transcript: 2026-11-25_1015_Teams\n\n- **Recording:** `2026-11-25_1015_Teams.opus`\n- **Date:** 2026-11-25 10:15\n\
              - **Apps:** Teams\n- **Duration:** 1:05\n- **Transcribed with:** whisper-1 on api.openai.com (speech API)\n\n---\n\n\
              **[00:00:01] Me:** hello there\n\n**[01:02:05] Others:** hi\n"
         );
-        assert!(to_markdown(&rec, 0.0, &cfg("http://x"), &[]).contains("_No speech detected._"));
+        assert!(to_markdown(&rec, 0.0, &cfg("http://x"), &[], &[]).contains("_No speech detected._"));
+    }
+
+    #[test]
+    fn transcription_time_is_a_header_field() {
+        assert_eq!(took_field(Duration::from_millis(135_400)), ("Transcription time", "2:15".to_string()));
+        assert_eq!(took_field(Duration::from_secs(3725)).1, "1:02:05");
+        let rec = RecordingJson {
+            id: "a.opus".into(),
+            file: "a.opus".into(),
+            started: String::new(),
+            started_iso: String::new(),
+            duration_secs: None,
+            apps: vec![],
+            trigger: None,
+            status: "complete".into(),
+            speakers: vec!["me"],
+            transcribed: false,
+            transcript_mtime: None,
+        };
+        let md = to_markdown_with(&rec, 65.0, "m", &[took_field(Duration::from_secs(9))], &[]);
+        assert!(md.contains("- **Transcribed with:** m\n- **Transcription time:** 0:09\n"), "{md}");
     }
 
     #[test]
@@ -707,6 +764,27 @@ mod tests {
         let s = vec![1i16; OUT_RATE as usize * 65];
         let parts = slices(&s, 30);
         assert_eq!(parts.iter().map(|p| (p.0, p.1.len())).collect::<Vec<_>>(), vec![(0.0, 480_000), (30.0, 480_000), (60.0, 80_000)]);
+    }
+
+    #[test]
+    fn parts_are_cut_at_the_quietest_frame_near_the_limit() {
+        let rate = OUT_RATE as usize;
+        // 250 s of loud audio with a quiet 20 ms gap at 110 s and another at 230 s.
+        let mut s = vec![3000i16; rate * 250];
+        for gap in [110, 230] {
+            s[gap * rate..gap * rate + rate / 50].fill(0);
+        }
+        let parts = parts_at_pauses(&s, 120, 20);
+        let got: Vec<(f64, usize)> = parts.iter().map(|p| (p.0, p.1.len())).collect();
+        assert_eq!(got, vec![(0.0, 110 * rate), (110.0, 120 * rate), (230.0, 20 * rate)]);
+        // No pause anywhere: still cut at the limit, nothing lost.
+        let flat = vec![3000i16; rate * 130];
+        let parts = parts_at_pauses(&flat, 120, 20);
+        assert_eq!(parts.iter().map(|p| p.1.len()).sum::<usize>(), flat.len());
+        assert!(parts.iter().all(|p| p.1.len() <= 120 * rate));
+        // Short enough: one part.
+        assert_eq!(parts_at_pauses(&s[..rate * 100], 120, 20).len(), 1);
+        assert!(parts_at_pauses(&[], 120, 20).is_empty());
     }
 
     #[test]
@@ -736,7 +814,7 @@ mod tests {
                     req.headers().get("authorization").map(|v| v.to_str().unwrap()).unwrap_or(""),
                     String::from_utf8_lossy(req.body())
                         .lines()
-                        .filter(|l| l.contains("json") || l.contains("audcap_session") || matches!(*l, "stereo" | "me" | "others"))
+                        .filter(|l| l.contains("json") || l.contains("audcap_session") || l.contains("language") || matches!(*l, "stereo" | "me" | "others" | "en"))
                         .collect::<Vec<_>>()
                         .join(",")
                 ));
@@ -774,6 +852,26 @@ mod tests {
         assert_eq!(seen.len(), 2, "health, then only the left channel (the right is silent): {seen:?}");
         assert!(seen[0].starts_with("GET /health"), "{}", seen[0]);
         assert!(seen[1].starts_with("POST /v1/audio/transcriptions auth=Bearer sk-test verbose_json"), "{}", seen[1]);
+    }
+
+    #[test]
+    fn a_job_sends_the_language() {
+        let dir = tempfile::tempdir().unwrap();
+        recording(dir.path(), 2);
+        let (url, seen) = fake_api(vec![NOT_WHISPER_MAX, (200, r#"{"segments":[{"start":0.5,"text":"hello"}]}"#)]);
+        let api = SpeechApi { language: "en".into(), ..cfg(&url) };
+        run(dir.path(), "a.opus", &api, &AtomicBool::new(false), &|_, _| {}).unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen[1].contains("name=\"language\",en"), "{}", seen[1]);
+    }
+
+    #[test]
+    fn auto_language_is_left_to_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        recording(dir.path(), 2);
+        let (url, seen) = fake_api(vec![NOT_WHISPER_MAX, (200, r#"{"segments":[{"start":0.5,"text":"hello"}]}"#)]);
+        run(dir.path(), "a.opus", &cfg(&url), &AtomicBool::new(false), &|_, _| {}).unwrap();
+        assert!(!seen.lock().unwrap()[1].contains("language"), "{:?}", seen.lock().unwrap());
     }
 
     #[test]

@@ -11,6 +11,14 @@ export type Transcript = { title: string; fields: Record<string, string>; segmen
 const LINE = /^\*\*\[(\d+):(\d\d):(\d\d)\] ([^*:\n]+?):\*\* ?(.*)$/
 const FIELD = /^- \*\*(.+?):\*\* (.*)$/
 
+/** The line under a transcript: "Duration 1:05 · Took 0:42 · <engine>", parts the file lacks left out. */
+export function transcriptMeta(t: Transcript): string {
+  const f = t.fields
+  return [f['Duration'] && `Duration ${f['Duration']}`, f['Transcription time'] && `Took ${f['Transcription time']}`, f['Transcribed with']]
+    .filter(Boolean)
+    .join(' · ')
+}
+
 export function parseTranscript(md: string): Transcript {
   const t: Transcript = { title: '', fields: {}, segments: [] }
   for (const raw of md.split('\n')) {

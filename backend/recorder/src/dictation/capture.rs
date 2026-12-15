@@ -113,12 +113,23 @@ impl Default for Shared {
 }
 
 /// `phrases` gets every phrase as it completes and the last one when the recording
-/// stops; it is dropped (closing the channel) when this returns.
-fn run(mut cons: HeapCons<f32>, mut writer: Writer, shared: &Shared, phrases: Option<Sender<Vec<f32>>>, mut segmenter: Segmenter) -> Result<Writer> {
+/// stops; `frames` gets every 20 ms frame as it is pumped. Both are dropped
+/// (closing the channels) when this returns.
+fn run(
+    mut cons: HeapCons<f32>,
+    mut writer: Writer,
+    shared: &Shared,
+    phrases: Option<Sender<Vec<f32>>>,
+    frames: Option<Sender<Vec<f32>>>,
+    mut segmenter: Segmenter,
+) -> Result<Writer> {
     loop {
         // Read the flag first, so one more drain always follows the stop request.
         let stop = shared.stop.load(Ordering::Acquire);
         let mut on_frame = |frame: &[f32]| {
+            if let Some(tx) = &frames {
+                let _ = tx.send(frame.to_vec());
+            }
             // Always segmented (even without `phrases`), so the noise floor is learned.
             let phrase = segmenter.push(frame);
             if let (Some(tx), Some(phrase)) = (&phrases, phrase) {
@@ -168,31 +179,51 @@ pub struct Capture {
 impl Capture {
     /// Opens the configured mic (the Windows default when none is chosen) and starts recording.
     /// `phrases` receives each phrase as it is spoken; the channel closes when the recording ends.
+    /// `frames` receives every 20 ms frame (48 kHz mono) as it is recorded.
     /// `seed`: the noise floor learned by the previous dictation (`noise_floor`).
-    pub fn start(cfg: &Config, now: DateTime<Local>, phrases: Option<Sender<Vec<f32>>>, seed: Option<f32>) -> Result<Capture> {
+    pub fn start(
+        cfg: &Config,
+        now: DateTime<Local>,
+        phrases: Option<Sender<Vec<f32>>>,
+        frames: Option<Sender<Vec<f32>>>,
+        seed: Option<f32>,
+    ) -> Result<Capture> {
         let (prod, cons) = HeapRb::<f32>::new(SAMPLE_RATE as usize * 2).split();
         let mic_id = Some(cfg.mic_device.clone()).filter(|s| !s.is_empty());
         let stream = CaptureStream::spawn(Source::Mic, mic_id, prod);
         let segmenter = Segmenter::new(cfg.dictation.noise_margin_db as f32, seed).with_min_phrase(cfg.dictation.min_phrase_secs as f32);
-        Self::with_ring(clip_path(&cfg.output_dir, now), cons, cfg.bitrate_kbps as i32 * 1000, Some(Feed::Stream(stream)), phrases, segmenter)
+        Self::with_ring(clip_path(&cfg.output_dir, now), cons, cfg.bitrate_kbps as i32 * 1000, Some(Feed::Stream(stream)), phrases, frames, segmenter)
     }
 
     /// Like `start`, from the mic kept open between dictations: the recording
     /// begins with the moment before the key press, and the room's noise floor
     /// is already known.
-    pub fn start_warm(cfg: &Config, now: DateTime<Local>, warm: &WarmMic, phrases: Option<Sender<Vec<f32>>>, seed: Option<f32>) -> Result<Capture> {
+    pub fn start_warm(
+        cfg: &Config,
+        now: DateTime<Local>,
+        warm: &WarmMic,
+        phrases: Option<Sender<Vec<f32>>>,
+        frames: Option<Sender<Vec<f32>>>,
+        seed: Option<f32>,
+    ) -> Result<Capture> {
         let (cons, tap, lead) = warm.tap();
         let segmenter = Segmenter::new(cfg.dictation.noise_margin_db as f32, warm.noise_floor().or(seed)).with_min_phrase(cfg.dictation.min_phrase_secs as f32);
-        let mut c = Self::with_ring(clip_path(&cfg.output_dir, now), cons, cfg.bitrate_kbps as i32 * 1000, Some(Feed::Tap(tap)), phrases, segmenter)?;
+        let mut c = Self::with_ring(clip_path(&cfg.output_dir, now), cons, cfg.bitrate_kbps as i32 * 1000, Some(Feed::Tap(tap)), phrases, frames, segmenter)?;
         c.lead_secs = lead as f64 / SAMPLE_RATE as f64;
         Ok(c)
     }
 
     /// A capture fed from a ring instead of the microphone, for live tests.
     #[cfg(test)]
-    pub(super) fn from_ring(cfg: &Config, now: DateTime<Local>, cons: HeapCons<f32>, phrases: Option<Sender<Vec<f32>>>) -> Result<Capture> {
+    pub(super) fn from_ring(
+        cfg: &Config,
+        now: DateTime<Local>,
+        cons: HeapCons<f32>,
+        phrases: Option<Sender<Vec<f32>>>,
+        frames: Option<Sender<Vec<f32>>>,
+    ) -> Result<Capture> {
         let segmenter = Segmenter::new(cfg.dictation.noise_margin_db as f32, None);
-        Self::with_ring(clip_path(&cfg.output_dir, now), cons, cfg.bitrate_kbps as i32 * 1000, None, phrases, segmenter)
+        Self::with_ring(clip_path(&cfg.output_dir, now), cons, cfg.bitrate_kbps as i32 * 1000, None, phrases, frames, segmenter)
     }
 
     /// The part everything but the microphone: audio arrives through `cons`.
@@ -202,6 +233,7 @@ impl Capture {
         bitrate_bps: i32,
         feed: Option<Feed>,
         phrases: Option<Sender<Vec<f32>>>,
+        frames: Option<Sender<Vec<f32>>>,
         segmenter: Segmenter,
     ) -> Result<Capture> {
         std::fs::create_dir_all(path.parent().context("clip path has no folder")?)?;
@@ -214,7 +246,7 @@ impl Capture {
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("dictation-capture".into())
-            .spawn(move || run(cons, writer, &s, phrases, segmenter))
+            .spawn(move || run(cons, writer, &s, phrases, frames, segmenter))
             .context("spawn the dictation thread")?;
         Ok(Capture { feed, shared, thread: Some(thread), part, path, lead_secs: 0.0 })
     }
@@ -317,7 +349,7 @@ mod tests {
     /// A capture fed from the returned producer instead of a microphone.
     fn capture_in(dir: &Path) -> (Capture, HeapProd<f32>) {
         let (prod, cons) = HeapRb::<f32>::new(SAMPLE_RATE as usize * 4).split();
-        let cap = Capture::with_ring(clip_path(dir, at()), cons, 24_000, None, None, Segmenter::default()).unwrap();
+        let cap = Capture::with_ring(clip_path(dir, at()), cons, 24_000, None, None, None, Segmenter::default()).unwrap();
         (cap, prod)
     }
 
@@ -327,7 +359,7 @@ mod tests {
         let (prod, cons) = HeapRb::<f32>::new(SAMPLE_RATE as usize * 6).split();
         let mut prod: HeapProd<f32> = prod;
         let (tx, rx) = std::sync::mpsc::channel();
-        let cap = Capture::with_ring(clip_path(dir.path(), at()), cons, 24_000, None, Some(tx), Segmenter::default()).unwrap();
+        let cap = Capture::with_ring(clip_path(dir.path(), at()), cons, 24_000, None, Some(tx), None, Segmenter::default()).unwrap();
         // A phrase, a pause, then words that are still being spoken at the release.
         prod.push_slice(&sine(secs(1.0), 0.3));
         prod.push_slice(&vec![0.0; secs(1.0)]);
@@ -351,7 +383,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let cfg = Config { output_dir: dir.path().to_path_buf(), ..Config::default() };
         let (tx, rx) = std::sync::mpsc::channel();
-        let cap = Capture::start_warm(&cfg, at(), &warm, Some(tx), None).unwrap();
+        let cap = Capture::start_warm(&cfg, at(), &warm, Some(tx), None, None).unwrap();
         mic.push_slice(&sine(secs(1.0), 0.3));
         std::thread::sleep(Duration::from_millis(200));
         let clip = cap.finish(false).unwrap().expect("a clip");
@@ -375,12 +407,41 @@ mod tests {
         mic.push_slice(&sine(secs(1.0), 0.3));
         std::thread::sleep(Duration::from_millis(100));
         let cfg = Config { output_dir: dir.path().to_path_buf(), ..Config::default() };
-        let cap = Capture::start_warm(&cfg, at(), &warm, None, None).unwrap();
+        let cap = Capture::start_warm(&cfg, at(), &warm, None, None, None).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         cap.cancel(true);
         assert!(files(dir.path()).is_empty(), "{:?}", files(dir.path()));
-        let cap = Capture::start_warm(&cfg, at(), &warm, None, None).unwrap();
+        let cap = Capture::start_warm(&cfg, at(), &warm, None, None, None).unwrap();
         assert!(cap.finish(true).unwrap().is_none(), "a finished tap is no clip either");
+    }
+
+    #[test]
+    fn every_frame_is_handed_out_live_and_the_feed_closes_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config { output_dir: dir.path().to_path_buf(), ..Config::default() };
+        let (mut prod, cons) = HeapRb::<f32>::new(SAMPLE_RATE as usize * 4).split();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let cap = Capture::from_ring(&cfg, at(), cons, None, Some(tx)).unwrap();
+        let pushed = sine(secs(1.0), 0.3);
+        prod.push_slice(&pushed);
+        let mut got = Vec::new();
+        for _ in 0..50 {
+            let frame = rx.recv_timeout(Duration::from_secs(3)).expect("a frame while recording");
+            assert_eq!(frame.len(), FRAME);
+            got.extend(frame);
+        }
+        assert_eq!(got, pushed, "the frames are the audio, in order");
+        cap.finish(false).unwrap();
+        let t = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(_) => assert!(t.elapsed() < Duration::from_secs(3)),
+                Err(e) => {
+                    assert_eq!(e, std::sync::mpsc::RecvTimeoutError::Disconnected);
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
@@ -523,7 +584,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         cfg.output_dir = dir.path().to_path_buf();
-        let cap = Capture::start(&cfg, Local::now(), None, None).unwrap();
+        let cap = Capture::start(&cfg, Local::now(), None, None, None).unwrap();
         std::thread::sleep(Duration::from_millis(1300));
         let clip = cap.finish(true).unwrap().expect("a clip");
         assert!(clip.secs > 0.8, "{}", clip.secs);

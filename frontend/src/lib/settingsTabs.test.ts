@@ -23,7 +23,7 @@ describe('dirtyTabs', () => {
     hotkeys: { start_stop: 'ctrl+alt+R' },
     start_with_windows: true,
     dictation: { enabled: true, noise_margin_db: 10 },
-    speech_api: { base_url: '', api_key: '', model: '' },
+    speech_api: { base_url: '', api_key: '', model: '', language: 'en' },
   }
   const edit = (f: (c: typeof base) => void) => {
     const c = structuredClone(base)
@@ -39,6 +39,9 @@ describe('dirtyTabs', () => {
     expect(dirtyTabs(base, edit((c) => (c.speech_api.model = 'whisper-1')))).toEqual(new Set(['transcription']))
     expect(dirtyTabs(base, edit((c) => (c.hotkeys.start_stop = 'F9')))).toEqual(new Set(['recording']))
     expect(dirtyTabs(base, edit((c) => (c.start_with_windows = false)))).toEqual(new Set(['recording']))
+  })
+  it('marks the Transcription tab dirty when the Claude folder changes', () => {
+    expect(dirtyTabs({ claude: { config_dir: '' } }, { claude: { config_dir: 'C:\\x' } })).toEqual(new Set(['transcription']))
   })
   it('handles a missing side', () => {
     expect(dirtyTabs(null, base)).toEqual(new Set())

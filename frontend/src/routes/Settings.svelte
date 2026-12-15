@@ -11,6 +11,7 @@
   import { rebase } from '../lib/config'
   import { keyOptions } from '../lib/keys'
   import { clampInt } from '../lib/numbers'
+  import { SPEECH_MODELS, speechLanguages } from '../lib/speech'
   import type { createTranscriber } from '../lib/transcriber.svelte'
 
   import MicTest from '../components/MicTest.svelte'
@@ -411,8 +412,16 @@
           <input class="input min-w-[260px] flex-1" type={showKey ? 'text' : 'password'} bind:value={form.speech_api.api_key} spellcheck="false" autocomplete="off" />
           <button class="btn btn-sm" onclick={() => (showKey = !showKey)}>{showKey ? 'Hide' : 'Show'}</button>
         </Field>
-        <Field label="Model name" help="e.g. whisper-1, gpt-4o-transcribe">
-          <input class="input w-full max-w-[320px]" bind:value={form.speech_api.model} placeholder="whisper-1" spellcheck="false" autocomplete="off" />
+        <Field label="Model name" help="Pick one or type any model the server has, e.g. whisper-1">
+          <input class="input w-full max-w-[320px]" list="speech-models" bind:value={form.speech_api.model} placeholder="faster-whisper-large-v3" spellcheck="false" autocomplete="off" />
+          <datalist id="speech-models">
+            {#each SPEECH_MODELS as m (m)}<option value={m}></option>{/each}
+          </datalist>
+        </Field>
+        <Field label="Language" help="Sent with each piece; Auto-detect lets the server guess.">
+          <select class="input w-56" bind:value={form.speech_api.language}>
+            {#each speechLanguages(form.speech_api.language) as [code, name] (code)}<option value={code}>{name}</option>{/each}
+          </select>
         </Field>
         <div class="flex flex-wrap items-center gap-3">
           <button class="btn" onclick={testSpeech} disabled={speechTesting}>{speechTesting ? 'Testing…' : 'Test connection'}</button>

@@ -16,7 +16,7 @@ const base: Config = {
   start_with_windows: false,
   transcriber_dir: '',
   web_port: 8766,
-  speech_api: { base_url: '', api_key: '', model: '' },
+  speech_api: { base_url: '', api_key: '', model: '', language: 'en' },
   dictation: { enabled: true, hold_key: 'RightAlt', toggle_key: 'RightAlt', keep_audio: true, max_secs: 300, paste_mode: 'live', engine: 'local', noise_margin_db: 10, api_phrases: true, mic_ready: 'off', min_phrase_secs: 0 },
 }
 

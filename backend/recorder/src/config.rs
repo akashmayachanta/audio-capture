@@ -40,6 +40,8 @@ pub enum DictationEngine {
     /// The `[speech_api]` endpoint: phrase by phrase while you talk (see
     /// `Dictation::api_phrases`), or the whole clip when you stop.
     Api,
+    /// Claude Code's speech-to-text with the `[claude]` sign-in, streamed live.
+    Claude,
 }
 
 /// Whether the dictation mic is kept open between dictations. Opening it on the
@@ -93,15 +95,23 @@ impl Default for Dictation {
 
 /// An OpenAI-compatible speech-to-text API (`POST {base_url}/audio/transcriptions`),
 /// an alternative to the local transcriber; see `speech_api`. Empty = not set up.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpeechApi {
     /// e.g. `https://api.openai.com/v1`
     pub base_url: String,
     /// Sent as `Authorization: Bearer`; empty = none.
     pub api_key: String,
-    /// e.g. `whisper-1`
+    /// e.g. `faster-whisper-large-v3`, `whisper-1`
     pub model: String,
+    /// Language code sent with each piece (`en`); empty = the server detects it.
+    pub language: String,
+}
+
+impl Default for SpeechApi {
+    fn default() -> Self {
+        Self { base_url: String::new(), api_key: String::new(), model: "faster-whisper-large-v3".into(), language: "en".into() }
+    }
 }
 
 impl SpeechApi {
@@ -113,6 +123,29 @@ impl SpeechApi {
         self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
         self.api_key = self.api_key.trim().to_string();
         self.model = self.model.trim().to_string();
+        self.language = self.language.trim().to_ascii_lowercase();
+        if self.language == "auto" {
+            self.language.clear();
+        }
+        self
+    }
+}
+
+/// Dictation through a Claude subscription (see `claude_auth`, `dictation::claude_stt`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeVoice {
+    /// Claude Code folder whose sign-in dictation uses; empty = `CLAUDE_CONFIG_DIR`,
+    /// else `%USERPROFILE%\.claude`.
+    pub config_dir: String,
+}
+
+impl ClaudeVoice {
+    /// Accepts a path from Explorer's "Copy as path" (quotes) or with a trailing slash.
+    pub fn sanitized(mut self) -> Self {
+        let s = self.config_dir.trim();
+        let s = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(s).trim();
+        self.config_dir = s.trim_end_matches(['\\', '/']).to_string();
         self
     }
 }
@@ -144,6 +177,7 @@ pub struct Config {
     pub web_port: u16,
     pub dictation: Dictation,
     pub speech_api: SpeechApi,
+    pub claude: ClaudeVoice,
 }
 
 /// Apps the detector knows by name; also the default allow-list.
@@ -181,6 +215,7 @@ impl Default for Config {
             web_port: 8766,
             dictation: Dictation::default(),
             speech_api: SpeechApi::default(),
+            claude: ClaudeVoice::default(),
         }
     }
 }
@@ -229,6 +264,7 @@ impl Config {
         self.dictation.noise_margin_db = self.dictation.noise_margin_db.clamp(3, 30);
         self.dictation.min_phrase_secs = self.dictation.min_phrase_secs.min(14);
         self.speech_api = self.speech_api.sanitized();
+        self.claude = self.claude.sanitized();
         if self.output_dir.as_os_str().to_string_lossy().trim().is_empty() {
             self.output_dir = Config::default().output_dir;
         }
@@ -301,6 +337,29 @@ mod tests {
     }
 
     #[test]
+    fn speech_api_defaults_to_large_v3_in_english_but_stays_off() {
+        let s = Config::default().speech_api;
+        assert_eq!(s.model, "faster-whisper-large-v3");
+        assert_eq!(s.language, "en");
+        assert!(!s.configured(), "off until a base URL is filled in");
+    }
+
+    #[test]
+    fn speech_api_language_is_trimmed_and_auto_means_none() {
+        let s = SpeechApi { language: " EN ".into(), ..SpeechApi::default() }.sanitized();
+        assert_eq!(s.language, "en");
+        let s = SpeechApi { language: "Auto".into(), ..SpeechApi::default() }.sanitized();
+        assert_eq!(s.language, "");
+    }
+
+    #[test]
+    fn an_old_speech_api_section_keeps_its_model_and_gets_english() {
+        let c: Config = toml::from_str("[speech_api]\nbase_url = \"http://h/v1\"\nmodel = \"whisper-1\"\n").unwrap();
+        assert_eq!(c.speech_api.model, "whisper-1");
+        assert_eq!(c.speech_api.language, "en");
+    }
+
+    #[test]
     fn empty_output_dir_falls_back_to_the_default() {
         // Otherwise recordings land in the tray's working directory (System32 at sign-in).
         let mut c = Config::default();
@@ -357,6 +416,26 @@ engine = \"api\"
 engine = \"local\"
 "), DictationEngine::Local);
         assert!(Config::default().to_toml().contains("engine = \"local\""));
+    }
+
+    #[test]
+    fn dictation_engine_can_be_claude() {
+        let c = Config::parse("[dictation]\nengine = \"claude\"\n").unwrap();
+        assert_eq!(c.dictation.engine, DictationEngine::Claude);
+        assert!(c.to_toml().contains("engine = \"claude\""));
+    }
+
+    #[test]
+    fn claude_dir_defaults_to_empty_and_round_trips() {
+        assert_eq!(Config::parse("").unwrap().claude.config_dir, "");
+        let c = Config::parse("[claude]\nconfig_dir = 'C:\\Users\\me\\.claude-x'\n").unwrap();
+        assert_eq!(Config::parse(&c.to_toml()).unwrap().claude.config_dir, r"C:\Users\me\.claude-x");
+    }
+
+    #[test]
+    fn claude_dir_is_trimmed_and_unquoted() {
+        let c = Config::parse("[claude]\nconfig_dir = '  \"C:\\Users\\me\\.claude-x\\\" '\n").unwrap();
+        assert_eq!(c.claude.config_dir, r"C:\Users\me\.claude-x");
     }
 
     #[test]

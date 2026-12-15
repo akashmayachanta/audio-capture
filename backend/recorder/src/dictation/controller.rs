@@ -10,6 +10,8 @@ pub enum Input {
     TranscriptReady(String),
     /// Transcribing is over and its text has already been pasted phrase by phrase.
     Finished,
+    /// The speech stream ended by itself while still listening: finish now.
+    StreamEnded,
     TranscriptFailed(String),
     CaptureFailed(String),
     /// Once a second; `listening_secs` is how long the capture has run.
@@ -21,6 +23,9 @@ pub enum Input {
 pub enum Action {
     /// Start the mic (silently: the press may still turn out to be a tap).
     StartCapture,
+    /// This press is a dictation (held `HOLD_MS`, or hands-free): an engine that
+    /// connects to a server may do so now.
+    Confirm,
     /// Start the speech service if it is not running.
     EnsureServer,
     ShowListening,
@@ -73,14 +78,16 @@ impl Controller {
         let (next, actions) = match (self.state, input) {
             (S::Idle, Input::Gesture(G::Pressed)) => (S::Pending, vec![A::StartCapture]),
             (S::Idle, Input::Gesture(G::DoubleTap)) => {
-                (S::Toggle, vec![A::StartCapture, A::EnsureServer, A::ShowListening])
+                (S::Toggle, vec![A::StartCapture, A::Confirm, A::EnsureServer, A::ShowListening])
             }
             (S::Pending, Input::Gesture(G::ShowOverlay)) => (S::Hold, vec![A::EnsureServer, A::ShowListening]),
             (S::Pending, Input::Gesture(G::TapDiscarded)) => (S::Idle, vec![A::DiscardCapture]),
             (S::Hold, Input::Gesture(G::TapDiscarded)) => (S::Idle, vec![A::DiscardCapture, A::HideOverlay]),
             (S::Pending | S::Hold, Input::Gesture(G::HoldReleased)) => (S::Transcribing, vec![A::FinishCapture]),
-            (S::Pending, Input::Gesture(G::DoubleTap)) => (S::Toggle, vec![A::EnsureServer, A::ShowListening]),
-            (S::Hold, Input::Gesture(G::DoubleTap)) => (S::Toggle, vec![]),
+            (S::Pending | S::Hold, Input::Gesture(G::HoldConfirmed)) => (self.state, vec![A::Confirm]),
+            (S::Pending, Input::Gesture(G::DoubleTap)) => (S::Toggle, vec![A::Confirm, A::EnsureServer, A::ShowListening]),
+            (S::Hold, Input::Gesture(G::DoubleTap)) => (S::Toggle, vec![A::Confirm]),
+            (S::Pending | S::Hold | S::Toggle, Input::StreamEnded) => (S::Transcribing, vec![A::FinishCapture]),
             (S::Pending | S::Hold, Input::Gesture(G::Cancelled)) => (S::Idle, vec![A::CancelCapture, A::HideOverlay]),
             (S::Toggle, Input::Gesture(G::DoubleTap | G::HoldReleased)) => (S::Transcribing, vec![A::FinishCapture]),
             (S::Pending | S::Hold | S::Toggle, Input::Esc | Input::Suspend) => {
@@ -193,7 +200,7 @@ mod tests {
     #[test]
     fn double_tap_toggles_on_keeping_the_capture_from_the_second_press() {
         let mut c = pending();
-        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::EnsureServer, Action::ShowListening]);
+        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::Confirm, Action::EnsureServer, Action::ShowListening]);
         assert_eq!(c.state(), State::Toggle);
     }
 
@@ -201,7 +208,7 @@ mod tests {
     fn double_tap_whose_second_press_already_showed_the_overlay_just_switches_to_toggle() {
         // The second tap was held 150-300 ms: ShowOverlay fired before DoubleTap.
         let mut c = hold();
-        assert_eq!(g(&mut c, G::DoubleTap), vec![]);
+        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::Confirm]);
         assert_eq!(c.state(), State::Toggle);
     }
 
@@ -210,7 +217,7 @@ mod tests {
         let mut c = c();
         assert_eq!(
             g(&mut c, G::DoubleTap),
-            vec![Action::StartCapture, Action::EnsureServer, Action::ShowListening]
+            vec![Action::StartCapture, Action::Confirm, Action::EnsureServer, Action::ShowListening]
         );
         assert_eq!(c.state(), State::Toggle);
     }
@@ -270,7 +277,7 @@ mod tests {
 
     #[test]
     fn second_trigger_while_transcribing_is_ignored() {
-        for gesture in [G::Pressed, G::ShowOverlay, G::HoldReleased, G::TapDiscarded, G::DoubleTap, G::Cancelled] {
+        for gesture in [G::Pressed, G::ShowOverlay, G::HoldConfirmed, G::HoldReleased, G::TapDiscarded, G::DoubleTap, G::Cancelled] {
             let mut c = transcribing();
             assert_eq!(g(&mut c, gesture), vec![], "{gesture:?}");
             assert_eq!(c.state(), State::Transcribing);
@@ -350,5 +357,36 @@ mod tests {
         let mut t = transcribing();
         assert_eq!(t.handle(Input::Suspend), vec![Action::CancelTranscription, Action::HideOverlay]);
         assert_eq!(c().handle(Input::Suspend), vec![]);
+    }
+
+    #[test]
+    fn a_confirmed_hold_confirms() {
+        let mut c = hold();
+        assert_eq!(g(&mut c, G::HoldConfirmed), vec![Action::Confirm]);
+        assert_eq!(c.state(), State::Hold);
+        let mut p = pending();
+        assert_eq!(g(&mut p, G::HoldConfirmed), vec![Action::Confirm]);
+        let mut t = toggle();
+        assert_eq!(g(&mut t, G::HoldConfirmed), vec![], "the taps around hands-free are ignored");
+    }
+
+    #[test]
+    fn hands_free_confirms() {
+        let mut c = c();
+        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::StartCapture, Action::Confirm, Action::EnsureServer, Action::ShowListening]);
+        let mut c = pending();
+        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::Confirm, Action::EnsureServer, Action::ShowListening]);
+        let mut c = hold();
+        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::Confirm]);
+    }
+
+    #[test]
+    fn stream_end_while_listening_finishes() {
+        for mut c in [hold(), toggle()] {
+            assert_eq!(c.handle(Input::StreamEnded), vec![Action::FinishCapture]);
+            assert_eq!(c.state(), State::Transcribing);
+        }
+        let mut c = transcribing();
+        assert_eq!(c.handle(Input::StreamEnded), vec![]);
     }
 }
