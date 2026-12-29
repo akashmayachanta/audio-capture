@@ -15,9 +15,9 @@ describe('pick', () => {
 
 describe('fieldsFor', () => {
   it('asks only for what the prompt uses', () => {
-    expect(fieldsFor(prompt('email'))).toEqual({ absent: true, subject: true })
     expect(fieldsFor(prompt('minutes'))).toEqual({ absent: true, subject: false })
-    expect(fieldsFor(prompt('actions'))).toEqual({ absent: false, subject: false })
+    expect(fieldsFor(prompt('minutes-short'))).toEqual({ absent: false, subject: false })
+    expect(fieldsFor(prompt('interview'))).toEqual({ absent: false, subject: false })
     expect(fieldsFor(prompt('my-email', { builtin: false }))).toEqual({ absent: true, subject: true })
   })
 })

@@ -1,6 +1,7 @@
 <script lang="ts">
   import Card from './Card.svelte'
   import Field from './Field.svelte'
+  import Toggle from './Toggle.svelte'
   import { local, type Connection } from '../lib/api'
   import { kindOf } from '../lib/connections'
   import { SPEECH_MODELS, speechLanguages } from '../lib/speech'
@@ -107,6 +108,9 @@
             <option value="on">On</option>
             <option value="off">Off</option>
           </select>
+        </Field>
+        <Field label="Stream" help="Show a summary while it is being written.">
+          <Toggle label="Stream" hideLabel bind:checked={connection.stream} />
         </Field>
       {:else}
         <Field label="Language" help="Auto-detect lets the server guess.">

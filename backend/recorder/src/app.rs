@@ -66,6 +66,7 @@ impl App {
             Ok(_) => {}
             Err(e) => tracing::warn!("recovery scan failed: {e:#}"),
         }
+        crate::prompts::seed(&config.output_dir);
         sync_autostart(config.start_with_windows);
         let controller = Controller::new(config.auto_record, Duration::from_secs(config.release_grace_secs));
         let mut tray = Tray::new()?;

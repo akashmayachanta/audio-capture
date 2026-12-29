@@ -31,6 +31,8 @@ pub struct Connection {
     pub config_dir: String,
     /// `llm` only: `on`, `off`, or empty = the server decides.
     pub thinking: String,
+    /// `llm` only: show the answer while it is written.
+    pub stream: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -47,6 +49,7 @@ impl Default for Connection {
             language: String::new(),
             config_dir: String::new(),
             thinking: String::new(),
+            stream: false,
             extra: BTreeMap::new(),
         }
     }
@@ -227,11 +230,11 @@ pub fn recordings_route(conns: &[Connection], service: &str) -> Result<Recording
 /// The LLM that writes summaries, or why there is none (`service` empty = none picked).
 pub fn summary_connection<'a>(conns: &'a [Connection], service: &str) -> Result<&'a Connection, String> {
     if service.is_empty() {
-        return Err("Add an LLM in Settings → Services, then pick it in Settings → Transcription → Summaries.".into());
+        return Err("Add an LLM in Settings → Services, then pick it in Settings → Summaries.".into());
     }
-    let c = find(conns, service, "Transcription")?;
+    let c = find(conns, service, "Summaries")?;
     if c.kind() != Kind::Llm {
-        return Err(format!("“{}” can't write summaries. Pick another in Settings → Transcription.", c.name));
+        return Err(format!("“{}” can't write summaries. Pick another in Settings → Summaries.", c.name));
     }
     c.problem().map_or(Ok(c), Err)
 }
@@ -349,9 +352,9 @@ mod tests {
         let list = vec![conn("h", "http", "http://h/v1", "m"), conn("l", "llm", "http://l/v1", "m"), conn("bad", "llm", "", "m")];
         assert_eq!(summary_connection(&list, "l").map(|c| c.id.as_str()), Ok("l"));
         let why = |service: &str| summary_connection(&list, service).unwrap_err();
-        assert_eq!(why(""), "Add an LLM in Settings → Services, then pick it in Settings → Transcription → Summaries.");
-        assert_eq!(why("gone"), "The service “gone” no longer exists. Pick another in Settings → Transcription.");
-        assert_eq!(why("h"), "“H” can't write summaries. Pick another in Settings → Transcription.");
+        assert_eq!(why(""), "Add an LLM in Settings → Services, then pick it in Settings → Summaries.");
+        assert_eq!(why("gone"), "The service “gone” no longer exists. Pick another in Settings → Summaries.");
+        assert_eq!(why("h"), "“H” can't write summaries. Pick another in Settings → Summaries.");
         assert_eq!(why("bad"), "Set the address of “BAD” in Settings → Services.");
         assert_eq!(dictation_route(&list, "l").unwrap_err(), "“L” can't be used for dictation. Pick another in Settings → Dictation.");
         assert!(recordings_route(&list, "l").is_err());

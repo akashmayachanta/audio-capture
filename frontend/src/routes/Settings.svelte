@@ -4,6 +4,7 @@
   import Field from '../components/Field.svelte'
   import Icon from '../components/Icon.svelte'
   import Segmented from '../components/Segmented.svelte'
+  import PromptSettings from '../components/PromptSettings.svelte'
   import ServiceButton from '../components/ServiceButton.svelte'
   import Toggle from '../components/Toggle.svelte'
   import { local, transcriber, type CaptureMode, type Config, type Connection, type DictationSource, type Device, type MicReady, type PasteMode } from '../lib/api'
@@ -31,6 +32,7 @@
     autorecord: 'zap',
     dictation: 'mic',
     transcription: 'text',
+    summaries: 'text',
     services: 'cloud',
     shortcuts: 'keyboard',
     general: 'gear',
@@ -557,8 +559,8 @@
           </Card>
         {/if}
 
-        {#if form && tab === 'transcription'}
-          <Card title="Summaries" description="Turns a transcript into a follow-up email. The transcript is sent to this service.">
+        {#if form && tab === 'summaries'}
+          <Card title="Service" description="The transcript is sent to this service.">
             <Field label="Summarize with" help="An LLM from Settings → Services.">
               <select class="input w-60" bind:value={form.summary.service}>
                 {#each choices(form.connections, 'summary', form.summary.service) as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
@@ -567,10 +569,11 @@
                 <span class="basis-full text-right text-[12.5px] text-danger">{problem(sumService)}</span>
               {/if}
             </Field>
-            <Field label="Prompt" help="summary-prompt.md in the recordings folder. Edit it in any text editor; changes apply to the next summary.">
-              <button class="btn" onclick={() => local.openFolder().catch((e) => (saveError = (e as Error).message))}>Open folder</button>
-            </Field>
+            <div class="text-[12.5px] text-muted">
+              <a href="#/settings/services" class="text-accent no-underline hover:underline">Manage services</a>
+            </div>
           </Card>
+          <PromptSettings />
         {/if}
 
         {#if form && tab === 'services'}

@@ -40,7 +40,7 @@ meeting), red (recording) or amber (paused).
   Pick **Me** or **Others** in the trim bar to trim one speaker only: their audio
   outside Start–End is muted and their transcript lines there are removed. The
   recording keeps its length, and the other speaker stays as it was.
-  **Summary**, next to Transcript, writes an email, minutes and more (see [Summaries](#summaries)).
+  **Summary**, next to Transcript, writes minutes and more (see [Summaries](#summaries)).
 - **Settings**, with a menu on the left: **Recording** (capture devices, folder,
   quality), **Auto-record** (meeting apps, timing), **Dictation** (keys, service,
   audio input, fine-tuning, microphone test), **Transcription** (the service
@@ -144,14 +144,15 @@ Either way the transcript is `<name>.md` next to the recording:
 
 ## Summaries
 
-Turns a transcript into a follow-up email, meeting minutes, action items, a status
-update, client requirements or interview notes, or whatever your own prompt asks for.
+Turns a transcript into meeting minutes (full or short), client requirements or
+interview notes, or whatever your own prompt asks for.
 
 1. **Settings → Services → + Add service → LLM for summaries**: fill in the address
    (up to `/v1`), key and model of any OpenAI-compatible chat API, then **Test** and
    save. The first LLM you add is picked for summaries; change it in **Settings →
-   Transcription → Summaries**. **Thinking** turns a model's reasoning on or off
-   (e.g. Qwen on Ollama); **Server default** sends nothing about it.
+   Summaries**. **Thinking** turns a model's reasoning on or off (e.g. Qwen on
+   Ollama); **Server default** sends nothing about it. **Stream** shows a summary
+   while it is being written.
 2. On a transcribed recording open **Summary**, pick a prompt, type the attendees
    (optional; the transcript only knows Me and Others) and click **Summarize**. Keep the window open
    until it is done.
@@ -161,9 +162,14 @@ update, client requirements or interview notes, or whatever your own prompt asks
 
 The transcript, the prompt and the names you type are sent to that service.
 
-**Edit prompt** changes a prompt, **New prompt** adds your own. They are kept in
-`<output_dir>\summary-prompts`. Each prompt keeps its own summary of a recording. If you
-had changed the old `summary-prompt.md`, it is still used for the follow-up email.
+Prompts are edited in **Settings → Summaries**, or as files: **Open folder** shows
+`<output_dir>\summary-prompts`, one `.md` per prompt (`# Name`, then what the
+summary should contain). `base.md` there holds the rules added to every prompt (who
+Me and Others are, use only what was said, what to check). In Settings a prompt opens as a preview; **Edit** shows
+the raw Markdown. AudCap writes the default ones there once; a changed or
+deleted one stays so. Delete the `.seeded` file there to get deleted defaults
+back. **Redo** on a summary makes it again. Each prompt keeps its own summary of
+a recording.
 
 ## Output
 
@@ -171,9 +177,8 @@ had changed the old `summary-prompt.md`, it is still used for the follow-up emai
 <output_dir>/2026/10/2026-10-19_1430_Teams.opus   Ogg Opus, 48 kHz (L = mic, R = system)
 <output_dir>/2026/10/2026-10-19_1430_Teams.json   sidecar: times, apps, devices, channels, pauses, markers, status
 <output_dir>/2026/10/2026-10-19_1430_Teams.md     transcript, once made
-<output_dir>/2026/10/2026-10-19_1430_Teams.summary.md   summary, once made
-<output_dir>/2026/10/2026-10-19_1430_Teams.summary.minutes.md   one made with another prompt
-<output_dir>/summary-prompts/                     prompts you changed or added
+<output_dir>/2026/10/2026-10-19_1430_Teams.summary.minutes.md   summary, one per prompt
+<output_dir>/summary-prompts/                     the summary prompts
 ```
 
 - Files are `*.part` while recording. After a crash they are finished on the

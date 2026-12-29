@@ -15,7 +15,7 @@ describe('tabFromHash', () => {
     expect(tabFromHash('')).toBe('recording')
   })
   it('lists every section once, Recording first', () => {
-    expect(TABS.map((t) => t.id)).toEqual(['recording', 'autorecord', 'dictation', 'transcription', 'services', 'shortcuts', 'general'])
+    expect(TABS.map((t) => t.id)).toEqual(['recording', 'autorecord', 'dictation', 'transcription', 'summaries', 'services', 'shortcuts', 'general'])
     expect(tabFromHash('#/settings/services')).toBe('services')
   })
   it('gives every section a label and a description', () => {
@@ -55,7 +55,7 @@ describe('dirtyTabs', () => {
     expect(dirtyTabs(base, edit((c) => (c.output_dir = 'D:/rec')))).toEqual(new Set(['recording']))
     expect(dirtyTabs(base, edit((c) => (c.dictation.noise_margin_db = 12)))).toEqual(new Set(['dictation']))
     expect(dirtyTabs(base, edit((c) => (c.transcription.service = 'a')))).toEqual(new Set(['transcription']))
-    expect(dirtyTabs(base, edit((c) => (c.summary.service = 'l')))).toEqual(new Set(['transcription']))
+    expect(dirtyTabs(base, edit((c) => (c.summary.service = 'l')))).toEqual(new Set(['summaries']))
     expect(dirtyTabs(base, edit((c) => (c.connections[0].base_url = 'http://x/v1')))).toEqual(new Set(['services']))
     expect(dirtyTabs(base, edit((c) => (c.start_with_windows = false)))).toEqual(new Set(['general']))
   })

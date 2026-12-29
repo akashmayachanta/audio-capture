@@ -26,6 +26,8 @@ export type Connection = {
   config_dir: string
   /** llm only: `on`, `off`, or empty = the server decides */
   thinking: string
+  /** llm only: show the answer while it is written */
+  stream: boolean
   [extra: string]: unknown
 }
 export type PasteMode = 'live' | 'end'
@@ -152,6 +154,11 @@ export const local = {
     if (!r.ok) throw new ApiError(`HTTP ${r.status}`, r.status)
     return r.text()
   },
+  /** What a streamed summary holds so far; '' when there is nothing yet. */
+  async partialSummary(id: string, prompt: string): Promise<string> {
+    const r = await fetch(`/api/summary?id=${encodeURIComponent(id)}&prompt=${encodeURIComponent(prompt)}&partial=1`)
+    return r.ok ? r.text() : ''
+  },
   /** Sends the transcript to the LLM picked for summaries; answers when the summary is written. */
   summarize: async (id: string, prompt: string, details: { subject: string; attendees: string; absent: string }) =>
     (await call<{ markdown: string }>('/api/summary', send('POST', { id, prompt, ...details }))).markdown,
@@ -161,6 +168,9 @@ export const local = {
   savePrompt: async (p: { id: string; name: string; text: string }) => (await call<{ id: string }>('/api/prompts', send('PUT', p))).id,
   /** Deletes the user's own prompt; resets a built-in one. */
   deletePrompt: (id: string) => call<object>(`/api/prompts?prompt=${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /** A default prompt goes back to how it came. */
+  resetPrompt: (id: string) => call<object>(`/api/prompts?prompt=${encodeURIComponent(id)}&reset=1`, { method: 'DELETE' }),
+  openPromptFolder: () => call<object>('/api/open-folder', send('POST', { prompts: true })),
   /**
    * Keeps `[start, end)` seconds of the recording (and its transcript); the rest is deleted.
    * With `speaker`, only that speaker's audio outside the range is silenced; the length stays.

@@ -12,6 +12,7 @@ const conn = (id: string, kind: string, base_url = 'http://x/v1', model = 'm'): 
   language: 'en',
   config_dir: '',
   thinking: '',
+  stream: false,
 })
 const preset = (key: string) => PRESETS.find((p) => p.key === key)!
 
@@ -34,7 +35,7 @@ describe('presets', () => {
     expect(preset('office-ws').make()).toMatchObject({ name: 'Office speech service', kind: 'ws', base_url: '', model: '' })
     expect(preset('claude').make()).toMatchObject({ name: 'Claude', kind: 'claude', config_dir: '' })
     expect(preset('http').make()).toMatchObject({ name: 'Speech server', kind: 'http', model: 'faster-whisper-large-v3' })
-    expect(preset('llm').make()).toMatchObject({ name: 'LLM', kind: 'llm', base_url: '', model: '', thinking: '' })
+    expect(preset('llm').make()).toMatchObject({ name: 'LLM', kind: 'llm', base_url: '', model: '', thinking: '', stream: false })
     expect(PRESETS.map((p) => p.label)).toEqual(['Groq', 'OpenAI', 'Office speech service (WebSocket)', 'Claude', 'Other OpenAI-compatible server', 'LLM for summaries (OpenAI-compatible)'])
   })
 })
@@ -123,9 +124,9 @@ describe('summaries', () => {
   const why = (service: string) => summaryProblem({ connections: list, summary: { service } })
   it('say why they can not be made (same texts as the backend)', () => {
     expect(why('l')).toBe('')
-    expect(why('')).toBe('Add an LLM in Settings → Services, then pick it in Settings → Transcription → Summaries.')
-    expect(why('gone')).toBe('The service “gone” no longer exists. Pick another in Settings → Transcription.')
-    expect(why('h')).toBe("“H” can't write summaries. Pick another in Settings → Transcription.")
+    expect(why('')).toBe('Add an LLM in Settings → Services, then pick it in Settings → Summaries.')
+    expect(why('gone')).toBe('The service “gone” no longer exists. Pick another in Settings → Summaries.')
+    expect(why('h')).toBe("“H” can't write summaries. Pick another in Settings → Summaries.")
     expect(why('bad')).toBe('Set the address of “BAD” in Settings → Services.')
   })
   it('use the first LLM added, and keep a choice already made', () => {

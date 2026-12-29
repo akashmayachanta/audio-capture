@@ -20,10 +20,10 @@ export const KINDS: Record<KnownKind, { label: string } & Record<Feature, boolea
 export const kindOf = (c: Connection) => (c.kind in KINDS ? KINDS[c.kind as KnownKind] : null)
 
 /** A connection's known fields, without the id (`Omit` on `Connection` would lose them to its index signature). */
-export type NewConnection = Pick<Connection, 'name' | 'kind' | 'base_url' | 'api_key' | 'model' | 'language' | 'config_dir' | 'thinking'>
+export type NewConnection = Pick<Connection, 'name' | 'kind' | 'base_url' | 'api_key' | 'model' | 'language' | 'config_dir' | 'thinking' | 'stream'>
 export type Preset = { key: 'groq' | 'openai' | 'office-ws' | 'claude' | 'http' | 'llm'; label: string; make: () => NewConnection }
 
-const blank = { base_url: '', api_key: '', model: '', language: 'en', config_dir: '', thinking: '' }
+const blank = { base_url: '', api_key: '', model: '', language: 'en', config_dir: '', thinking: '', stream: false }
 
 export const PRESETS: Preset[] = [
   { key: 'groq', label: 'Groq', make: () => ({ ...blank, name: 'Groq', kind: 'http', base_url: 'https://api.groq.com/openai/v1', model: 'whisper-large-v3-turbo' }) },
@@ -101,10 +101,10 @@ export function problem(c: Connection): string | null {
 /** Why Summarize can't be used; '' = ready. The same texts as `summary_connection` in connections.rs. */
 export function summaryProblem(cfg: Pick<Config, 'connections' | 'summary'>): string {
   const id = cfg.summary.service
-  if (!id) return 'Add an LLM in Settings → Services, then pick it in Settings → Transcription → Summaries.'
+  if (!id) return 'Add an LLM in Settings → Services, then pick it in Settings → Summaries.'
   const c = cfg.connections.find((x) => x.id === id)
-  if (!c) return `The service “${id}” no longer exists. Pick another in Settings → Transcription.`
-  if (!kindOf(c)?.summary) return `“${c.name}” can't write summaries. Pick another in Settings → Transcription.`
+  if (!c) return `The service “${id}” no longer exists. Pick another in Settings → Summaries.`
+  if (!kindOf(c)?.summary) return `“${c.name}” can't write summaries. Pick another in Settings → Summaries.`
   return problem(c) ?? ''
 }
 

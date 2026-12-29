@@ -1,13 +1,14 @@
 // Settings is split into sections, listed in the left menu; the section is the hash
 // sub-path (#/settings/dictation), so the tray or a link can open one directly.
 
-export type Tab = 'recording' | 'autorecord' | 'dictation' | 'transcription' | 'services' | 'shortcuts' | 'general'
+export type Tab = 'recording' | 'autorecord' | 'dictation' | 'transcription' | 'summaries' | 'services' | 'shortcuts' | 'general'
 
 export const TABS: { id: Tab; label: string; description: string }[] = [
   { id: 'recording', label: 'Recording', description: 'What gets recorded, and where it is saved.' },
   { id: 'autorecord', label: 'Auto-record', description: 'Start recording when a meeting app starts using the microphone.' },
   { id: 'dictation', label: 'Dictation', description: 'Talk into any text field: your words are typed where the cursor is.' },
-  { id: 'transcription', label: 'Transcription', description: 'What Transcribe and Summarize on the Recordings page use.' },
+  { id: 'transcription', label: 'Transcription', description: 'What Transcribe on the Recordings page uses.' },
+  { id: 'summaries', label: 'Summaries', description: 'The LLM that writes summaries, and what each kind of summary contains.' },
   { id: 'services', label: 'Services', description: 'Servers that turn speech into text, and LLMs that write summaries. Each feature picks one.' },
   { id: 'shortcuts', label: 'Shortcuts', description: 'Global shortcuts that work in any app, e.g. ctrl+alt+R.' },
   { id: 'general', label: 'General', description: 'Startup and appearance.' },
@@ -26,7 +27,7 @@ const TAB_OF: Record<string, Tab> = {
   min_duration_secs: 'autorecord',
   dictation: 'dictation',
   transcription: 'transcription',
-  summary: 'transcription',
+  summary: 'summaries',
   connections: 'services',
   hotkeys: 'shortcuts',
   start_with_windows: 'general',

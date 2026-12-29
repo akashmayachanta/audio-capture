@@ -364,22 +364,26 @@ fn put_prompt(host: &dyn Host, body: &[u8]) -> Resp {
     }
 }
 
-/// `?prompt=`: deletes the user's own prompt, or resets a built-in one.
+/// `?prompt=`: deletes that prompt; with `&reset=1` a default one goes back to how it came.
 fn delete_prompt(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
     let id = query_param(req.uri().query().unwrap_or(""), "prompt").unwrap_or_default();
-    match crate::prompts::delete(&output_dir(host), &id) {
+    let reset = query_param(req.uri().query().unwrap_or(""), "reset").is_some();
+    let done = if reset { crate::prompts::reset(&output_dir(host), &id) } else { crate::prompts::delete(&output_dir(host), &id) };
+    match done {
         Ok(()) => ok_json(json!({})),
         Err(e) => error(StatusCode::CONFLICT, &e),
     }
 }
 
 /// The recording's summary (Markdown) from `?prompt=` (none = the follow-up email), when
-/// one was made.
+/// one was made. With `&partial=1`, what a streamed one holds so far.
 fn summary(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
     let Some(opus) = recording(host, req) else { return not_found() };
     let prompt = query_param(req.uri().query().unwrap_or(""), "prompt");
     let Some(ext) = crate::prompts::summary_ext(prompt.as_deref().unwrap_or(crate::prompts::DEFAULT)) else { return not_found() };
-    match std::fs::read(files::sibling(&opus, &ext)) {
+    let partial = query_param(req.uri().query().unwrap_or(""), "partial").is_some();
+    let path = if partial { crate::summary::partial_file(&opus, &ext) } else { files::sibling(&opus, &ext) };
+    match std::fs::read(path) {
         Ok(bytes) => response(StatusCode::OK, "text/markdown; charset=utf-8", bytes),
         Err(_) => error(StatusCode::NOT_FOUND, "no summary yet"),
     }
@@ -579,9 +583,17 @@ fn open_folder(host: &dyn Host, body: &[u8]) -> Resp {
     #[derive(Deserialize, Default)]
     struct Body {
         id: Option<String>,
+        /// The summary prompts' folder.
+        #[serde(default)]
+        prompts: bool,
     }
     let b: Body = serde_json::from_slice(body).unwrap_or_default();
     let out = output_dir(host);
+    if b.prompts {
+        crate::prompts::seed(&out);
+        host.open_folder(&crate::prompts::folder(&out));
+        return ok_json(json!({}));
+    }
     let dir = b
         .id
         .and_then(|id| files::resolve_recording(&out, &id))
@@ -916,7 +928,8 @@ mod tests {
         let host = FakeHost::new();
         let opus = host.recording("a.opus", b"OggS");
         std::fs::write(opus.with_extension("md"), "# Transcript: a\n\n- **Date:** x\n\n---\n\n**[00:00:01] Me:** hello there\n").unwrap();
-        std::fs::write(host.out().join("summary-prompt.md"), "MY PROMPT").unwrap();
+        std::fs::create_dir_all(host.out().join("summary-prompts")).unwrap();
+        std::fs::write(host.out().join("summary-prompts/minutes.md"), "MY PROMPT").unwrap();
         let (url, seen) = fake_llm(200, r#"{"choices":[{"message":{"content":" Hi Ann, "}}]}"#);
         host.edit(|c| {
             c.connections = vec![service("l", "llm", &url)];
@@ -927,15 +940,47 @@ mod tests {
         let r = handle(&host, &req("POST", &format!("{BASE}/api/summary"), r#"{"id":"a.opus","attendees":"Ann"}"#));
         assert_eq!((r.status().as_u16(), json(&r)["markdown"].as_str()), (200, Some("Hi Ann,")));
         let sent: serde_json::Value = serde_json::from_str(&seen.join().unwrap()).unwrap();
-        assert_eq!((sent["model"].as_str(), sent["messages"][0]["content"].as_str()), (Some("m"), Some("MY PROMPT")));
+        assert_eq!(sent["model"], "m");
+        assert!(sent["messages"][0]["content"].as_str().unwrap().ends_with("\n\nMY PROMPT"));
         let user = sent["messages"][1]["content"].as_str().unwrap();
         assert!(user.contains("Attendees: Ann") && user.contains("hello there"), "{user}");
         assert_eq!(handle(&host, &req("GET", &get, "")).body(), b"Hi Ann,");
         // It goes with the recording.
-        assert!(host.out().join("a.summary.md").is_file());
+        assert!(host.out().join("a.summary.minutes.md").is_file());
         assert_eq!(handle(&host, &req("DELETE", &format!("{BASE}/api/recording?id=a.opus"), "")).status(), 200);
-        assert!(!host.out().join("a.summary.md").exists());
-        assert!(host.out().join("summary-prompt.md").is_file());
+        assert!(!host.out().join("a.summary.minutes.md").exists());
+        assert!(host.out().join("summary-prompts/minutes.md").is_file());
+    }
+
+    #[test]
+    fn a_streamed_summary_is_kept_like_any_other() {
+        let host = FakeHost::new();
+        let opus = host.recording("a.opus", b"OggS");
+        std::fs::write(opus.with_extension("md"), "**[00:00:01] Me:** hi\n").unwrap();
+        // The fake says application/json: the reply is read by what it holds.
+        let (url, seen) = fake_llm(200, "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        host.edit(|c| {
+            c.connections = vec![Connection { stream: true, ..service("l", "llm", &url) }];
+            c.summary.service = "l".into();
+        });
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/summary"), r#"{"id":"a.opus"}"#));
+        assert_eq!(json(&r)["markdown"], "Hi");
+        assert!(seen.join().unwrap().contains(r#""stream":true"#));
+        let partial = format!("{BASE}/api/summary?id=a.opus&partial=1");
+        assert_eq!(handle(&host, &req("GET", &partial, "")).status(), 404, "nothing is left of the run");
+        std::fs::write(host.out().join("a.summary.minutes.md.tmp"), "Hal").unwrap();
+        assert_eq!(handle(&host, &req("GET", &partial, "")).body(), b"Hal");
+    }
+
+    #[test]
+    fn a_default_prompt_can_be_reset_and_its_folder_opened() {
+        let host = FakeHost::new();
+        let url = format!("{BASE}/api/prompts");
+        assert_eq!(handle(&host, &req("GET", &url, "")).status(), 200);
+        std::fs::write(host.out().join("summary-prompts/client.md"), "mine").unwrap();
+        assert_eq!(handle(&host, &req("DELETE", &format!("{url}?prompt=client&reset=1"), "")).status(), 200);
+        assert!(std::fs::read_to_string(host.out().join("summary-prompts/client.md")).unwrap().starts_with("# Client requirements"));
+        assert_eq!(handle(&host, &req("POST", &format!("{BASE}/api/open-folder"), r#"{"prompts":true}"#)).status(), 200);
     }
 
     #[test]
@@ -958,11 +1003,11 @@ mod tests {
         assert_eq!(json(&r)["markdown"], "mine");
         assert!(seen.join().unwrap().contains("MY TEXT"));
         let get = |p: &str| handle(&host, &req("GET", &format!("{BASE}/api/summary?id=a.opus{p}"), "")).body().to_vec();
-        assert_eq!((get(""), get("&prompt=my-mine")), (b"the email".to_vec(), b"mine".to_vec()));
+        assert_eq!((get("&prompt=email"), get("&prompt=my-mine")), (b"the email".to_vec(), b"mine".to_vec()));
         assert_eq!(handle(&host, &req("GET", &format!("{BASE}/api/summary?id=a.opus&prompt=../x"), "")).status(), 404);
         let list = json(&handle(&host, &req("GET", &prompts, "")));
         let made: Vec<_> = list["prompts"].as_array().unwrap().iter().filter(|p| p["made"] == true).map(|p| p["id"].as_str().unwrap()).collect();
-        assert_eq!(made, ["email", "my-mine"]);
+        assert_eq!(made, ["my-mine"]);
         // A deleted prompt goes from the list; its summary goes with the recording.
         assert_eq!(handle(&host, &req("DELETE", &format!("{BASE}/api/prompts?prompt=my-mine"), "")).status(), 200);
         assert_eq!(handle(&host, &req("DELETE", &format!("{BASE}/api/recording?id=a.opus"), "")).status(), 200);
@@ -988,7 +1033,7 @@ mod tests {
         assert_eq!(post("../a.opus").0, 404);
         assert_eq!(post("a.opus"), (409, "Transcribe the recording first.".into()));
         std::fs::write(opus.with_extension("md"), "**[00:00:01] Me:** hi\n").unwrap();
-        assert_eq!(post("a.opus"), (409, "Add an LLM in Settings → Services, then pick it in Settings → Transcription → Summaries.".into()));
+        assert_eq!(post("a.opus"), (409, "Add an LLM in Settings → Services, then pick it in Settings → Summaries.".into()));
         let (url, _seen) = fake_llm(401, r#"{"error":{"message":"bad key"}}"#);
         host.edit(|c| {
             c.connections = vec![service("l", "llm", &url)];

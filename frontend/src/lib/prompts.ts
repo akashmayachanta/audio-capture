@@ -10,7 +10,7 @@ export const NEW_DRAFT: Draft = { id: '', name: '', text: '' }
 
 /** The details a prompt can use besides the attendees; the user's own may use any. */
 export function fieldsFor(p: Prompt): { absent: boolean; subject: boolean } {
-  return { absent: !p.builtin || p.id === 'email' || p.id === 'minutes', subject: !p.builtin || p.id === 'email' }
+  return { absent: !p.builtin || p.id === 'minutes', subject: !p.builtin }
 }
 
 export const draftOf = (p: Prompt): Draft => ({ id: p.id, name: p.name, text: p.text })
