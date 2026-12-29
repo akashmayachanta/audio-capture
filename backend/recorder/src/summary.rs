@@ -1,7 +1,7 @@
 //! Summaries: a recording's transcript and the user's prompt go to an LLM
 //! (`POST {base_url}/chat/completions`, OpenAI-compatible; an `llm` connection), and
-//! the reply is kept as `<recording>.summary.md`. The prompt is
-//! `<output_dir>/summary-prompt.md`, read on every request, so an edit counts at once.
+//! the reply is kept beside it, one file per prompt (`prompts::summary_ext`). The prompt
+//! (`prompts.rs`) is read on every request, so an edit counts at once.
 
 use std::path::Path;
 use std::time::Duration;
@@ -10,13 +10,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::connections::Connection;
+use crate::prompts;
 use crate::speech_api::error_message;
 use crate::web_api::files::{self, RecordingJson};
 
-pub const PROMPT_FILE: &str = "summary-prompt.md";
-/// `with_extension` value of a recording's summary.
-pub const EXT: &str = "summary.md";
-const DEFAULT_PROMPT: &str = include_str!("../assets/summary-prompt.md");
 /// A long meeting on a slow local model takes minutes.
 const TIMEOUT: Duration = Duration::from_secs(600);
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -29,26 +26,6 @@ pub struct Details {
     pub attendees: String,
     /// Not on the call, but copied on the email.
     pub absent: String,
-}
-
-/// The prompt file's text. A missing file is created with the default prompt; an
-/// empty one is left alone and the default is used.
-fn load_prompt(output_dir: &Path) -> Result<String, String> {
-    let default = || DEFAULT_PROMPT.replace("\r\n", "\n");
-    let path = output_dir.join(PROMPT_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let text = text.trim_start_matches('\u{feff}').trim();
-            Ok(if text.is_empty() { default() } else { text.to_string() })
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Err(e) = std::fs::write(&path, default()) {
-                tracing::warn!("could not write {}: {e}", path.display());
-            }
-            Ok(default())
-        }
-        Err(e) => Err(format!("Could not read the prompt {}: {e}", path.display())),
-    }
 }
 
 /// The transcript without its header (file name, server, timing).
@@ -116,20 +93,22 @@ pub fn test(c: &Connection) -> (bool, String) {
     }
 }
 
-/// Makes and saves the summary of `rec` (its file is `opus`) from the transcript `md`.
-pub fn summarize(output_dir: &Path, opus: &Path, rec: &RecordingJson, md: &str, c: &Connection, d: &Details) -> Result<String, String> {
+/// Makes and saves the summary of `rec` (its file is `opus`) from the transcript `md`,
+/// with the prompt `prompt` (an id).
+pub fn summarize(output_dir: &Path, opus: &Path, rec: &RecordingJson, md: &str, c: &Connection, prompt: &str, d: &Details) -> Result<String, String> {
     let transcript = transcript_body(md);
     if transcript.is_empty() {
         return Err("The transcript is empty.".into());
     }
-    let prompt = load_prompt(output_dir)?;
+    let system = prompts::system(output_dir, prompt)?;
+    let ext = prompts::summary_ext(prompt).ok_or("This prompt no longer exists.")?;
     let when = chrono::DateTime::parse_from_rfc3339(&rec.started_iso).map_or_else(|_| rec.started.clone(), |t| t.format("%A, %Y-%m-%d %H:%M").to_string());
     let messages = json!([
-        { "role": "system", "content": prompt },
+        { "role": "system", "content": system },
         { "role": "user", "content": user_message(d, &when, &rec.speakers, &transcript) },
     ]);
     let summary = chat(c, messages, TIMEOUT)?;
-    let (dest, tmp) = (files::sibling(opus, EXT), files::sibling(opus, "summary.md.tmp"));
+    let (dest, tmp) = (files::sibling(opus, &ext), files::sibling(opus, &format!("{ext}.tmp")));
     std::fs::write(&tmp, &summary).and_then(|()| std::fs::rename(&tmp, &dest)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("Could not write the summary: {e}")
@@ -140,20 +119,6 @@ pub fn summarize(output_dir: &Path, opus: &Path, rec: &RecordingJson, md: &str, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_prompt_file_is_created_once_and_then_the_users() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(PROMPT_FILE);
-        let first = load_prompt(dir.path()).unwrap();
-        assert!(first.contains("follow-up email") && !first.contains('\r'));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
-        std::fs::write(&path, "\u{feff}mine\n").unwrap();
-        assert_eq!(load_prompt(dir.path()).unwrap(), "mine");
-        std::fs::write(&path, " \n").unwrap();
-        assert_eq!(load_prompt(dir.path()).unwrap(), first);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), " \n", "the user's file is never overwritten");
-    }
 
     #[test]
     fn only_the_spoken_part_of_the_transcript_is_sent() {

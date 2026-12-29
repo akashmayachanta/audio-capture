@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { listenGains } from './listen'
+import { heard, listenGains, toggleSpeaker } from './listen'
 
 describe('listenGains', () => {
   it('plays the chosen speakers', () => {
@@ -16,5 +16,21 @@ describe('listenGains', () => {
   })
   it('follows the channel map, not a fixed order', () => {
     expect(listenGains(['others', 'me'], 'me')).toEqual([0, 1])
+  })
+})
+
+describe('toggleSpeaker', () => {
+  it('mutes a speaker, and unmutes them again', () => {
+    expect(toggleSpeaker('all', 'me')).toBe('others')
+    expect(toggleSpeaker('others', 'me')).toBe('all')
+  })
+  it('never leaves silence: muting the only one heard brings the other back', () => {
+    expect(toggleSpeaker('me', 'me')).toBe('others')
+  })
+})
+
+describe('heard', () => {
+  it('is everyone unless one speaker was picked', () => {
+    expect([heard('all', 'me'), heard('me', 'me'), heard('others', 'me')]).toEqual([true, true, false])
   })
 })

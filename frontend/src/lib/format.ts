@@ -14,24 +14,24 @@ function dayKey(d: Date): string {
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
 }
 
-/** Consecutive items grouped by local day: "Today", "Yesterday", else a date. */
+/** "Today", "Yesterday", else a date (with the year only when it isn't this one). */
+export function dayLabel(d: Date, today: Date): string {
+  if (dayKey(d) === dayKey(today)) return 'Today'
+  if (dayKey(d) === dayKey(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1))) return 'Yesterday'
+  const year = d.getFullYear() === today.getFullYear() ? undefined : 'numeric'
+  return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year })
+}
+
+export const longDate = (d: Date): string => d.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+
+/** Consecutive items grouped by local day (`dayLabel`). */
 export function groupByDay<T extends { started_iso: string }>(items: T[], today: Date): { label: string; items: T[] }[] {
-  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1)
   const groups: { key: string; label: string; items: T[] }[] = []
   for (const item of items) {
     const d = new Date(item.started_iso)
     const key = dayKey(d)
     let g = groups[groups.length - 1]
-    if (!g || g.key !== key) {
-      const label =
-        key === dayKey(today)
-          ? 'Today'
-          : key === dayKey(yesterday)
-            ? 'Yesterday'
-            : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
-      g = { key, label, items: [] }
-      groups.push(g)
-    }
+    if (!g || g.key !== key) groups.push((g = { key, label: dayLabel(d, today), items: [] }))
     g.items.push(item)
   }
   return groups.map(({ label, items }) => ({ label, items }))

@@ -4,12 +4,16 @@
 </script>
 
 <script lang="ts">
-  // One waveform per speaker under the player: see where each one talks, click to go there.
+  // One waveform per speaker, and the player's seek bar: see where each one talks, click to
+  // go there. A click on a speaker's name mutes them.
   // While trimming, the parts that will go are shaded on the rows the trim touches.
   import { local } from '../lib/api'
   import { fmtTime } from '../lib/format'
+  import { heard, toggleSpeaker, type Listen } from '../lib/listen'
+  import { jump, stepFor } from '../lib/playback'
   import type { TrimRange, TrimTarget } from '../lib/trim'
   import { bars, rowsFor, timeAt, trimShade, type Peaks } from '../lib/waveform'
+  import Icon from './Icon.svelte'
 
   let {
     id,
@@ -19,6 +23,7 @@
     duration,
     onseek,
     trim = null,
+    listen = $bindable('all'),
   }: {
     id: string
     speakers: string[]
@@ -27,6 +32,7 @@
     duration: number
     onseek: (t: number) => void
     trim?: { range: TrimRange; target: TrimTarget } | null
+    listen?: Listen
   } = $props()
 
   /** Peaks asked for; drawn bars are the loudest of their slice. */
@@ -119,20 +125,38 @@
     onseek(at(e))
   }
 
+  function onkey(e: KeyboardEvent) {
+    const step = stepFor(e.key)
+    if (!step || !secs) return
+    e.preventDefault()
+    onseek(jump(time, step, secs))
+  }
+
   function move(e: PointerEvent) {
     hover = at(e)
     if (dragging) onseek(hover)
   }
 </script>
 
-<div class="mt-2 rounded-2xl border border-line bg-panel px-3.5 py-2.5 shadow-card">
-  {#if error}
-    <div class="text-[12.5px] text-muted">No waveform: {error}</div>
-  {:else}
-    <div class="flex gap-2.5">
-      <div class="flex w-[52px] flex-none flex-col gap-1">
+<div>
+  <div class="flex gap-3">
+      <div class="flex w-[88px] flex-none flex-col gap-1">
         {#each rows as row (row.ch)}
-          <span class={['flex h-[30px] items-center text-[12px] font-medium', row.who === 'others' ? 'text-others' : 'text-me']}>{row.label}</span>
+          {@const who = row.who === 'others' ? 'others' : 'me'}
+          {@const color = who === 'others' ? 'text-others' : 'text-me'}
+          {#if rows.length > 1}
+            {@const on = heard(listen, who)}
+            <button
+              class={['flex h-[30px] items-center gap-2 rounded-md px-2 text-[13px] font-semibold hover:bg-panel-2', on ? color : 'text-muted']}
+              aria-pressed={on}
+              title={on ? `Mute ${row.label} and hide their lines` : `Unmute ${row.label}`}
+              onclick={() => (listen = toggleSpeaker(listen, who))}
+            >
+              <Icon name={on ? 'volume' : 'mute'} size={16} />{row.label}
+            </button>
+          {:else}
+            <span class={['flex h-[30px] items-center px-2 text-[13px] font-semibold', color]}>{row.label}</span>
+          {/if}
         {/each}
       </div>
       <!-- The waveforms: click or drag to go there. -->
@@ -140,11 +164,13 @@
         class="relative flex min-w-0 flex-1 cursor-pointer touch-none flex-col gap-1 select-none"
         bind:clientWidth={width}
         role="slider"
-        tabindex="-1"
-        aria-label="Seek on the waveform"
+        tabindex="0"
+        aria-label="Seek"
         aria-valuemin={0}
         aria-valuemax={secs}
         aria-valuenow={time}
+        aria-valuetext={fmtTime(time)}
+        onkeydown={onkey}
         onpointerdown={down}
         onpointermove={move}
         onpointerup={() => (dragging = false)}
@@ -152,9 +178,9 @@
       >
         {#each rows as row, i (row.ch)}
           {@const shade = trim ? trimShade(trim.range, trim.target, row.who) : null}
-          <div class="relative h-[30px]">
-            <canvas bind:this={canvases[i]} class="absolute inset-0 h-full w-full" class:opacity-0={!peaks}></canvas>
-            {#if !peaks}
+          <div class={['relative h-[30px]', rows.length > 1 && !heard(listen, row.who === 'others' ? 'others' : 'me') && 'opacity-30']}>
+            <canvas bind:this={canvases[i]} class="absolute inset-0 h-full w-full" class:opacity-0={!peaks && !error}></canvas>
+            {#if !peaks && !error}
               <div class="absolute inset-x-0 top-1/2 h-px animate-pulse bg-line-strong"></div>
             {/if}
             {#if shade}
@@ -183,6 +209,6 @@
           </div>
         {/if}
       </div>
-    </div>
-  {/if}
+  </div>
+  {#if error}<div class="mt-1 pl-[100px] text-[12.5px] text-muted">No waveform: {error}</div>{/if}
 </div>

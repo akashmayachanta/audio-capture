@@ -18,6 +18,7 @@ pub mod recordings;
 pub mod trim;
 pub mod transcriber;
 pub mod speech_api;
+pub mod prompts;
 pub mod summary;
 pub mod claude_auth;
 pub mod web_api;

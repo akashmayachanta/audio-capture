@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Icon from '../components/Icon.svelte'
+  import Menu from '../components/Menu.svelte'
   import Player from '../components/Player.svelte'
   import RecordingList from '../components/RecordingList.svelte'
-  import Segmented from '../components/Segmented.svelte'
   import ServiceButton from '../components/ServiceButton.svelte'
   import SummaryView from '../components/SummaryView.svelte'
   import TranscriptView from '../components/TranscriptView.svelte'
@@ -12,8 +12,9 @@
   import type { TrimRange, TrimTarget } from '../lib/trim'
   import { local, transcriber } from '../lib/api'
   import { recordingsRoute, summaryProblem } from '../lib/connections'
-  import { fmtDuration } from '../lib/format'
-  import { mergeRecordings, sameFolder, type Job, type LocalRecording } from '../lib/recordings'
+  import { dayLabel, longDate } from '../lib/format'
+  import type { Listen } from '../lib/listen'
+  import { isBusy, mergeRecordings, note, playerAction, progressLabel, sameFolder, transcribeProblem, type Job, type LocalRecording, type Row } from '../lib/recordings'
   import type { createTranscriber } from '../lib/transcriber.svelte'
 
   let { tx, active = true }: { tx: ReturnType<typeof createTranscriber>; active?: boolean } = $props()
@@ -46,6 +47,8 @@
   let apiActive = new Set<number>()
   let view = $state<'transcript' | 'summary'>('transcript')
   let noSummary = $state('')
+  let listen = $state<Listen>('all')
+  let page: HTMLElement | undefined = $state()
 
   async function pollSpeech() {
     try {
@@ -125,11 +128,25 @@
   const t = $derived(tx.current)
   const rows = $derived(mergeRecordings(recordings, [...(t.online ? (t.state?.jobs ?? []) : []), ...apiJobs]))
   const rec = $derived(rows.find((r) => r.id === selected) ?? null)
-  const busy = $derived(rec?.job?.state === 'queued' || rec?.job?.state === 'running')
+  const busy = $derived(!!rec && isBusy(rec))
+  const failed = $derived(rec?.job?.state === 'error' ? rec.job.error || 'unknown error' : '')
   const folderMismatch = $derived(!!(t.online && t.state && outputDir && !sameFolder(t.state.recordings_dir, outputDir)))
-  const modelReady = $derived(!!t.state?.engine.active)
-  const apiReady = $derived(!apiProblem)
-  const canTranscribe = $derived(uses === 'api' ? apiReady : uses === 'local' && t.online && modelReady && !folderMismatch)
+  const blocked = $derived(transcribeProblem({ uses, online: t.online, folderMismatch, modelReady: !!t.state?.engine.active, serviceProblem: apiProblem }))
+  const BLOCKED = {
+    loading: 'Reading the settings…',
+    service: 'Set up the service in Settings → Transcription',
+    offline: 'The transcriber on this PC is not running',
+    folder: 'The transcriber reads another folder than AudCap saves to',
+    model: 'No transcription model is loaded',
+  }
+
+  function select(id: string) {
+    if (id === selected) return
+    selected = id
+    listen = 'all'
+    trimFor = null
+    page?.scrollTo(0, 0)
+  }
 
   function transcribe(id: string) {
     return act(async () => {
@@ -199,150 +216,186 @@
     })
   }
 
-  const title =(r: NonNullable<typeof rec>) => [r.started || r.file, r.apps.join(', ')].filter(Boolean).join(' · ')
+  const title = (r: LocalRecording) => (r.started ? `${dayLabel(new Date(r.started_iso), new Date())}, ${r.started.slice(11)}` : r.file)
+  const subtitle = (r: LocalRecording) => [r.started && longDate(new Date(r.started_iso)), note(r)].filter(Boolean).join(' · ')
+
+  const menu = (r: Row) => [
+    { label: 'Show in folder', onclick: () => void act(() => local.openFolder(r.id)) },
+    {
+      label: 'Trim…',
+      title: busy ? 'Wait for the transcription to finish' : 'Cut off the start or the end, for both speakers or one',
+      disabled: busy || !audioSecs || trimFor === r.id,
+      onclick: () => openTrim(r.id),
+    },
+    ...(r.transcribed ? [{ label: 'Delete transcript', disabled: busy, onclick: () => deleteTranscript(r.id) }] : []),
+    { label: 'Delete recording', danger: true, disabled: busy, onclick: () => deleteRecording(r.id) },
+  ]
 </script>
 
-<div class="grid h-full min-h-0 grid-cols-[280px_1fr] lg:grid-cols-[minmax(300px,360px)_1fr]">
+{#snippet why()}
+  {#if blocked === 'service'}
+    <div class="hint">
+      <Icon name="alert" size={16} />
+      <span><a href="#/settings/transcription">Set up the service in Settings → Transcription.</a><br />{apiProblem}</span>
+    </div>
+  {:else if blocked === 'offline'}
+    <div class="hint hint-neutral items-center">
+      <span class="flex-1">{tx.service.phase === 'starting' ? 'Starting the transcriber…' : 'The transcriber on this PC is not running.'}</span>
+      <ServiceButton {tx} small />
+    </div>
+    {#if tx.service.failure}
+      <div class="hint"><Icon name="alert" size={16} /> <span class="whitespace-pre-wrap">{tx.service.failure}</span></div>
+    {/if}
+  {:else if blocked === 'folder'}
+    <div class="hint">
+      <Icon name="alert" size={16} />
+      <span
+        >The transcriber reads <code class="font-mono text-[11.5px] break-all">{t.state?.recordings_dir}</code> but AudCap saves to
+        <code class="font-mono text-[11.5px] break-all">{outputDir}</code>. Point both at the same folder to transcribe.</span
+      >
+    </div>
+  {:else if blocked === 'model'}
+    <div class="hint hint-neutral"><span><a href="#/settings/transcription">Load a transcription model in Settings</a> to transcribe.</span></div>
+  {/if}
+{/snippet}
+
+<div class="grid h-full min-h-0 grid-cols-[232px_minmax(0,1fr)] lg:grid-cols-[272px_minmax(0,1fr)]">
   <aside class="flex min-h-0 flex-col border-r border-line bg-panel">
-    <header class="flex items-center justify-between pt-3.5 pr-2.5 pb-1.5 pl-[18px]">
-      <h2 class="m-0 text-[15px] font-semibold">Recordings <span class="ml-1 font-medium text-faint">{recordings.length || ''}</span></h2>
-      <div class="flex gap-0.5">
-        <button class="icon-btn" title="Refresh" aria-label="Refresh" onclick={refresh}><Icon name="refresh" /></button>
-        <button class="icon-btn" title="Open recordings folder" aria-label="Open recordings folder" onclick={() => act(() => local.openFolder())}>
-          <Icon name="folder" />
-        </button>
+    <header class="flex items-center justify-between pt-3 pr-2.5 pb-1 pl-[18px]">
+      <div class="flex items-center gap-2.5 text-[15px] font-semibold tracking-tight">
+        <!-- Same mark as the tray and exe icon (backend/recorder/src/icon.rs). -->
+        <svg class="size-[22px] text-brand" viewBox="0 0 100 100" aria-hidden="true">
+          <rect x="3" y="3" width="94" height="94" rx="24" fill="currentColor" />
+          <g fill="#fff"><rect x="22.0" y="37" width="6.2" height="26" rx="3.1" /><rect x="34.5" y="27" width="6.2" height="46" rx="3.1" /><rect x="46.9" y="19" width="6.2" height="62" rx="3.1" /><rect x="59.3" y="27" width="6.2" height="46" rx="3.1" /><rect x="71.8" y="37" width="6.2" height="26" rx="3.1" /></g>
+        </svg>AudCap
       </div>
+      <button class="icon-btn" title="Open recordings folder" aria-label="Open recordings folder" onclick={() => act(() => local.openFolder())}>
+        <Icon name="folder" />
+      </button>
     </header>
 
-    <div class="flex flex-col gap-1.5 px-3 [&:not(:empty)]:pb-1.5">
-      {#if uses === null}
-        <!-- Waiting for the tray: no hints until it answers. -->
-        {#if apiError}
-          <div class="hint"><Icon name="alert" size={16} /> {apiError}</div>
-        {/if}
-      {:else if uses === 'api'}
-        {#if apiError}
-          <div class="hint"><Icon name="alert" size={16} /> {apiError}</div>
-        {:else if !apiReady}
-          <div class="hint">
-            <Icon name="alert" size={16} />
-            <span
-              ><a href="#/settings/transcription">Set up the service in Settings → Transcription.</a>{#if apiProblem}<br />{apiProblem}{/if}</span
-            >
-          </div>
-        {/if}
-      {:else if !t.online}
-        <div class="hint hint-neutral items-center">
-          <span class="flex-1">{tx.service.phase === 'starting' ? 'Starting the transcriber…' : 'Transcription is offline.'}</span>
-          <ServiceButton {tx} small />
-        </div>
-        {#if tx.service.failure}
-          <div class="hint"><Icon name="alert" size={16} /> <span class="whitespace-pre-wrap">{tx.service.failure}</span></div>
-        {/if}
-      {:else if folderMismatch}
-        <div class="hint">
-          <Icon name="alert" size={16} />
-          <span
-            >The transcriber reads <code class="font-mono text-[11.5px] break-all">{t.state?.recordings_dir}</code> but AudCap saves to
-            <code class="font-mono text-[11.5px] break-all">{outputDir}</code>. Point both at the same folder to transcribe.</span
-          >
-        </div>
-      {:else if !modelReady}
-        <div class="hint hint-neutral">Load a transcription model in Settings to transcribe.</div>
-      {/if}
-      {#if actionError}
-        <div class="hint"><Icon name="alert" size={16} /> {actionError}</div>
-      {/if}
-    </div>
-
-    <div class="flex-1 overflow-y-auto pb-3">
+    <nav class="min-h-0 flex-1 overflow-y-auto pb-3" aria-label="Recordings">
       {#if loadError}
-        <div class="px-6 py-12 text-center text-muted">Could not list recordings: {loadError}</div>
+        <div class="px-[18px] py-8 text-muted">Could not list recordings: {loadError}</div>
       {:else if loaded && rows.length === 0}
-        <div class="px-6 py-12 text-center text-muted">No recordings yet in<br /><code class="font-mono text-[11.5px] break-all">{outputDir}</code></div>
+        <div class="px-[18px] py-8 text-muted">No recordings yet in<br /><code class="font-mono text-[11.5px] break-all">{outputDir}</code></div>
       {:else}
-        <RecordingList
-          {rows}
-          {selected}
-          {canTranscribe}
-          onselect={(id) => (selected = id)}
-          ontranscribe={transcribe}
-          oncancel={cancel}
-          ondelete={deleteRecording}
-        />
+        <RecordingList {rows} {selected} onselect={select} ondelete={deleteRecording} />
       {/if}
+    </nav>
+
+    <div class="border-t border-line p-2">
+      <a href="#/settings" class="flex h-[38px] items-center gap-2.5 rounded-lg px-2.5 text-muted no-underline hover:bg-panel-2 hover:text-fg"><Icon name="gear" />Settings</a>
     </div>
   </aside>
 
-  <section class="min-w-0 overflow-y-auto px-5 pt-[18px] pb-10 lg:px-8 lg:pt-[22px] lg:pb-12">
-    {#if rec}
-      <h1 class="m-0 text-[21px] font-semibold tracking-tight">{title(rec)}</h1>
-      <div class="mt-2.5 mb-4 flex flex-wrap gap-1.5 text-xs">
-        {#if rec.duration_secs != null}<span class="rounded-full border border-line bg-panel px-2.5 py-0.5 text-muted">{fmtDuration(rec.duration_secs)}</span>{/if}
-        {#if rec.trigger}<span class="rounded-full border border-line bg-panel px-2.5 py-0.5 text-muted">{rec.trigger === 'auto' ? 'Auto-recorded' : 'Manual'}</span>{/if}
-        {#if rec.status === 'recovered'}<span class="rounded-full bg-warn-soft px-2.5 py-0.5 text-warn">Recovered after a crash</span>{/if}
-        <span class="rounded-full border border-line bg-panel px-2.5 py-0.5 text-muted"
-          >{rec.speakers.length > 1 ? 'Me + Others' : rec.speakers[0] === 'others' ? 'Others only' : 'Me only'}</span
-        >
-        <button class="rounded-full border border-line bg-panel px-2.5 py-0.5 text-accent hover:border-accent" onclick={() => act(() => local.openFolder(rec.id))}
-          >Show in folder</button
-        >
-        <button
-          class="rounded-full border border-line bg-panel px-2.5 py-0.5 text-accent hover:enabled:border-accent disabled:opacity-40"
-          title={busy ? 'Wait for the transcription to finish' : 'Cut off the start or the end, for both speakers or one'}
-          disabled={busy || !audioSecs || trimFor === rec.id}
-          onclick={() => openTrim(rec.id)}>Trim…</button
-        >
+  <section class="flex min-h-0 min-w-0 flex-col">
+    <div class="min-h-0 flex-1 overflow-y-auto px-6 pt-6 pb-10 lg:px-10 lg:pt-8" bind:this={page}>
+      <div class="mx-auto max-w-[760px]">
+        {#if actionError}
+          <div class="hint mb-4"><Icon name="alert" size={16} /> <span>{actionError}</span></div>
+        {/if}
+        {#if apiError && uses === 'api'}
+          <div class="hint mb-4"><Icon name="alert" size={16} /> <span>{apiError}</span></div>
+        {/if}
+        {#if rec}
+          <header class="flex items-start justify-between gap-4">
+            <div class="min-w-0">
+              <h1 class="m-0 text-[24px] leading-tight font-semibold tracking-tight break-words">{title(rec)}</h1>
+              <p class="mt-1 text-muted">{subtitle(rec)}</p>
+            </div>
+            <Menu label="More actions" items={menu(rec)} />
+          </header>
+
+          {#if busy}
+            <div class="mt-8">
+              <div class="text-[15px]">{rec.job!.state === 'queued' ? 'Waiting to be transcribed' : `Transcribing, ${progressLabel(rec.job!)}`}</div>
+              <div class="mt-3 h-1 overflow-hidden rounded-full bg-line" title={rec.job!.phase}>
+                <div class="h-full bg-accent transition-[width] duration-500" style={`width:${Math.round(rec.job!.progress * 100)}%`}></div>
+              </div>
+              <p class="mt-3 text-muted">
+                {rec.transcribed ? 'The transcript below is replaced when it is done.' : 'You can play the recording or open another one meanwhile.'}
+              </p>
+            </div>
+          {:else if failed}
+            <div class="hint mt-5"><Icon name="alert" size={16} /> <span class="whitespace-pre-wrap">The transcription failed: {failed}</span></div>
+          {/if}
+
+          {#if rec.transcribed}
+            <div class="mt-5 flex gap-6 border-b border-line">
+              {#each [['transcript', 'Transcript'], ['summary', 'Summary']] as const as [key, label] (key)}
+                <button
+                  class={['-mb-px h-10 border-b-2 font-semibold', view === key ? 'border-accent' : 'border-transparent text-muted hover:text-fg']}
+                  aria-pressed={view === key}
+                  onclick={() => (view = key)}>{label}</button
+                >
+              {/each}
+            </div>
+            {#if view === 'summary'}
+              <SummaryView id={rec.id} problem={noSummary} transcribing={busy} />
+            {:else}
+              <TranscriptView
+                id={rec.id}
+                transcribed={rec.transcribed}
+                version={rec.transcript_mtime}
+                speakers={rec.speakers}
+                {listen}
+                {time}
+                {playing}
+                onseek={(s) => player?.seek(s)}
+              />
+            {/if}
+          {:else if !busy}
+            <div class="mt-8 flex flex-col gap-3">
+              <p class="text-[15px] text-muted">This recording has no transcript yet.{blocked ? '' : ' Press Transcribe in the player to make one.'}</p>
+              {@render why()}
+            </div>
+          {/if}
+        {:else if loaded}
+          <div class="py-12 text-center text-muted">{rows.length ? 'Select a recording.' : 'Your recordings appear here.'}</div>
+        {/if}
       </div>
-      <div class="sticky -top-[22px] z-20 -mt-2 bg-linear-to-b from-bg from-85% to-transparent py-2">
-        <Player bind:this={player} id={rec.id} speakers={rec.speakers} version={versions[rec.id] ?? 0} bind:time bind:playing bind:duration={audioSecs} />
+    </div>
+
+    {#if rec}
+      {@const trimming = trimFor === rec.id && !!audioSecs}
+      {@const action = playerAction(rec)}
+      <footer class="relative flex-none border-t border-line bg-panel px-4 pt-3 pb-2.5 lg:px-6">
         <Waveform
           id={rec.id}
           speakers={rec.speakers}
           version={versions[rec.id] ?? 0}
           {time}
           duration={audioSecs}
+          bind:listen
           onseek={(s) => player?.seek(s, playing)}
-          trim={trimFor === rec.id && trimRange ? { range: trimRange, target: trimTarget } : null}
+          trim={trimming && trimRange ? { range: trimRange, target: trimTarget } : null}
         />
-        {#if trimFor === rec.id && audioSecs}
-          <TrimBar
-            total={audioSecs}
-            {time}
-            speakers={rec.speakers}
-            bind:range={trimRange}
-            bind:target={trimTarget}
-            busy={trimBusy || busy}
-            onsave={(r, target) => saveTrim(rec.id, r, target)}
-            oncancel={() => (trimFor = null)}
-            onseek={(s) => player?.seek(s, false)}
-          />
-        {/if}
-      </div>
-      {#if rec.transcribed}
-        <div class="mt-4 mb-3">
-          <Segmented
-            label="View"
-            bind:value={view}
-            options={[
-              { value: 'transcript', label: 'Transcript' },
-              { value: 'summary', label: 'Summary' },
-            ]}
-          />
-        </div>
-      {/if}
-      {#if rec.transcribed && view === 'summary'}
-        <SummaryView id={rec.id} problem={noSummary} transcribing={busy} />
-      {:else}
-        <TranscriptView
-          id={rec.id}
-          transcribed={rec.transcribed}
-          version={rec.transcript_mtime}
-          {busy}
-          {time} {playing} onseek={(s) => player?.seek(s)} ondelete={() => deleteTranscript(rec.id)} />
-      {/if}
-    {:else if loaded}
-      <div class="px-6 py-12 text-center text-muted">Select a recording.</div>
+        <Player bind:this={player} id={rec.id} speakers={rec.speakers} version={versions[rec.id] ?? 0} {listen} {trimming} bind:time bind:playing bind:duration={audioSecs}>
+          {#if trimming}
+            <TrimBar
+              total={audioSecs}
+              {time}
+              speakers={rec.speakers}
+              bind:range={trimRange}
+              bind:target={trimTarget}
+              busy={trimBusy || busy}
+              onsave={(r, target) => saveTrim(rec.id, r, target)}
+              oncancel={() => (trimFor = null)}
+              onseek={(s) => player?.seek(s, false)}
+            />
+          {:else if action === 'cancel'}
+            <button class="btn h-[38px] w-[116px] justify-center" title="Cancel the transcription" onclick={() => cancel(rec.job!)}>Cancel</button>
+          {:else}
+            <button
+              class={['btn h-[38px] w-[116px] justify-center', action === 'transcribe' && 'btn-primary']}
+              disabled={!!blocked}
+              title={blocked ? BLOCKED[blocked] : action === 'redo' ? 'Transcribe this recording again' : undefined}
+              onclick={() => transcribe(rec.id)}>{action === 'redo' ? 'Redo' : 'Transcribe'}</button
+            >
+          {/if}
+        </Player>
+      </footer>
     {/if}
   </section>
 </div>

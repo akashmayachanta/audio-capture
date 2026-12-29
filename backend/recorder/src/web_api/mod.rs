@@ -92,6 +92,12 @@ pub fn handle(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
             Method::POST => summarize(host, req.body()),
             _ => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
         },
+        "prompts" => match *m {
+            Method::GET => prompts(host, req),
+            Method::PUT => put_prompt(host, req.body()),
+            Method::DELETE => delete_prompt(host, req),
+            _ => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        },
         "recording" => only(Method::DELETE, &|| delete_recording(host, req)),
         "trim" => only(Method::POST, &|| trim(host, req.body())),
         "audio" => only(Method::GET, &|| audio(host, req)),
@@ -323,22 +329,70 @@ fn transcript(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
     }
 }
 
-/// The recording's summary (Markdown), when one was made.
+/// The summary prompts. With `?id=`, `made` says which of them that recording has a
+/// summary from. Window only, like the summaries.
+fn prompts(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
+    let opus = recording(host, req);
+    let made = |id: &str| opus.as_ref().zip(crate::prompts::summary_ext(id)).is_some_and(|(o, ext)| files::sibling(o, &ext).is_file());
+    let list: Vec<_> = crate::prompts::list(&output_dir(host))
+        .iter()
+        .map(|p| {
+            let mut v = serde_json::to_value(p).unwrap();
+            v["made"] = json!(made(&p.id));
+            v
+        })
+        .collect();
+    ok_json(json!({ "prompts": list }))
+}
+
+/// `{id?, name, text}`: changes a prompt, or adds one (no `id`). Answers `{id}`.
+fn put_prompt(host: &dyn Host, body: &[u8]) -> Resp {
+    #[derive(Deserialize)]
+    struct Body {
+        #[serde(default)]
+        id: String,
+        name: String,
+        text: String,
+    }
+    let b: Body = match serde_json::from_slice(body) {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}")),
+    };
+    match crate::prompts::save(&output_dir(host), &b.id, &b.name, &b.text) {
+        Ok(id) => ok_json(json!({ "id": id })),
+        Err(e) => error(StatusCode::CONFLICT, &e),
+    }
+}
+
+/// `?prompt=`: deletes the user's own prompt, or resets a built-in one.
+fn delete_prompt(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
+    let id = query_param(req.uri().query().unwrap_or(""), "prompt").unwrap_or_default();
+    match crate::prompts::delete(&output_dir(host), &id) {
+        Ok(()) => ok_json(json!({})),
+        Err(e) => error(StatusCode::CONFLICT, &e),
+    }
+}
+
+/// The recording's summary (Markdown) from `?prompt=` (none = the follow-up email), when
+/// one was made.
 fn summary(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
     let Some(opus) = recording(host, req) else { return not_found() };
-    match std::fs::read(files::sibling(&opus, crate::summary::EXT)) {
+    let prompt = query_param(req.uri().query().unwrap_or(""), "prompt");
+    let Some(ext) = crate::prompts::summary_ext(prompt.as_deref().unwrap_or(crate::prompts::DEFAULT)) else { return not_found() };
+    match std::fs::read(files::sibling(&opus, &ext)) {
         Ok(bytes) => response(StatusCode::OK, "text/markdown; charset=utf-8", bytes),
         Err(_) => error(StatusCode::NOT_FOUND, "no summary yet"),
     }
 }
 
-/// `{id, subject?, attendees?, absent?}`: sends the transcript to the LLM picked for
+/// `{id, prompt?, subject?, attendees?, absent?}`: sends the transcript to the LLM picked for
 /// summaries and answers `{markdown}` when it is done (minutes, for a slow model). Window
 /// only: other local apps can't send transcripts out.
 fn summarize(host: &dyn Host, body: &[u8]) -> Resp {
     #[derive(Deserialize)]
     struct Body {
         id: String,
+        prompt: Option<String>,
         #[serde(flatten)]
         details: crate::summary::Details,
     }
@@ -358,7 +412,8 @@ fn summarize(host: &dyn Host, body: &[u8]) -> Resp {
         Ok(llm) => llm,
         Err(e) => return error(StatusCode::CONFLICT, &e),
     };
-    match crate::summary::summarize(&c.output_dir, &opus, &rec, &md, llm, &b.details) {
+    let prompt = b.prompt.as_deref().unwrap_or(crate::prompts::DEFAULT);
+    match crate::summary::summarize(&c.output_dir, &opus, &rec, &md, llm, prompt, &b.details) {
         Ok(markdown) => ok_json(json!({ "markdown": markdown })),
         Err(e) => error(StatusCode::BAD_GATEWAY, &e),
     }
@@ -420,15 +475,18 @@ fn delete_transcript(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
     }
 }
 
-/// Deletes the recording with its sidecar, transcript and summary. The `.opus` goes
+/// Deletes the recording with its sidecar, transcript and summaries. The `.opus` goes
 /// first: if it is in use nothing is removed.
 fn delete_recording(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
     let Some(opus) = recording(host, req) else { return not_found() };
     if let Err(e) = std::fs::remove_file(&opus) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not delete the recording: {e}"));
     }
-    for ext in ["json", "md", crate::summary::EXT] {
+    for ext in ["json", "md"] {
         let _ = std::fs::remove_file(files::sibling(&opus, ext));
+    }
+    for summary in files::summaries(&opus) {
+        let _ = std::fs::remove_file(summary);
     }
     ok_json(json!({}))
 }
@@ -881,6 +939,45 @@ mod tests {
     }
 
     #[test]
+    fn each_prompt_makes_its_own_summary() {
+        let host = FakeHost::new();
+        let opus = host.recording("a.opus", b"OggS");
+        host.recording("a.b.opus", b"OggS");
+        std::fs::write(opus.with_extension("md"), "**[00:00:01] Me:** hi\n").unwrap();
+        std::fs::write(host.out().join("a.summary.md"), "the email").unwrap();
+        std::fs::write(host.out().join("a.b.summary.md"), "another recording's").unwrap();
+        let prompts = format!("{BASE}/api/prompts?id=a.opus");
+        let r = handle(&host, &req("PUT", &prompts, r#"{"name":"Mine","text":"MY TEXT"}"#));
+        assert_eq!(json(&r)["id"], "my-mine");
+        let (url, seen) = fake_llm(200, r#"{"choices":[{"message":{"content":"mine"}}]}"#);
+        host.edit(|c| {
+            c.connections = vec![service("l", "llm", &url)];
+            c.summary.service = "l".into();
+        });
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/summary"), r#"{"id":"a.opus","prompt":"my-mine"}"#));
+        assert_eq!(json(&r)["markdown"], "mine");
+        assert!(seen.join().unwrap().contains("MY TEXT"));
+        let get = |p: &str| handle(&host, &req("GET", &format!("{BASE}/api/summary?id=a.opus{p}"), "")).body().to_vec();
+        assert_eq!((get(""), get("&prompt=my-mine")), (b"the email".to_vec(), b"mine".to_vec()));
+        assert_eq!(handle(&host, &req("GET", &format!("{BASE}/api/summary?id=a.opus&prompt=../x"), "")).status(), 404);
+        let list = json(&handle(&host, &req("GET", &prompts, "")));
+        let made: Vec<_> = list["prompts"].as_array().unwrap().iter().filter(|p| p["made"] == true).map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(made, ["email", "my-mine"]);
+        // A deleted prompt goes from the list; its summary goes with the recording.
+        assert_eq!(handle(&host, &req("DELETE", &format!("{BASE}/api/prompts?prompt=my-mine"), "")).status(), 200);
+        assert_eq!(handle(&host, &req("DELETE", &format!("{BASE}/api/recording?id=a.opus"), "")).status(), 200);
+        assert!(!host.out().join("a.summary.md").exists() && !host.out().join("a.summary.my-mine.md").exists());
+        assert!(host.out().join("a.b.summary.md").is_file());
+    }
+
+    #[test]
+    fn a_prompt_without_a_text_is_refused() {
+        let host = FakeHost::new();
+        let put = |body: &str| handle(&host, &req("PUT", &format!("{BASE}/api/prompts"), body)).status().as_u16();
+        assert_eq!((put(r#"{"name":"a","text":" "}"#), put(r#"{"id":"../a","name":"a","text":"x"}"#), put("{}")), (409, 409, 400));
+    }
+
+    #[test]
     fn a_summary_says_what_is_missing() {
         let host = FakeHost::new();
         let opus = host.recording("a.opus", b"OggS");
@@ -903,7 +1000,7 @@ mod tests {
 
     #[test]
     fn other_apps_can_not_ask_for_a_summary() {
-        assert!(!server::ROUTES.contains(&"summary"));
+        assert!(!server::ROUTES.contains(&"summary") && !server::ROUTES.contains(&"prompts"));
     }
 
     #[test]

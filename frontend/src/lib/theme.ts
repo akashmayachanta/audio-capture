@@ -14,14 +14,6 @@ export function resolveTheme(t: Theme, systemDark: boolean): 'light' | 'dark' {
   return t === 'system' ? (systemDark ? 'dark' : 'light') : t
 }
 
-export function nextTheme(t: Theme): Theme {
-  return t === 'system' ? 'light' : t === 'light' ? 'dark' : 'system'
-}
-
-export function themeLabel(t: Theme): string {
-  return t === 'system' ? 'Theme: match Windows' : `Theme: ${t}`
-}
-
 export function loadTheme(): Theme {
   try {
     return parseTheme(localStorage.getItem(KEY))

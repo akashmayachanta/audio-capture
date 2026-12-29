@@ -2,6 +2,8 @@
 // (format: backend/transcriber/app/markdown.py). Lines that are not transcript
 // lines are ignored, so hand edits survive.
 
+import { heard, type Listen } from './listen'
+
 export type Speaker = 'me' | 'others'
 /** `speaker`: which side (the mic is "me", everyone else "others"); `name`: the label as written in the
  * transcript ("Me", "Others", or e.g. "Speaker" for a one-channel file sent to a Whisper Max server). */
@@ -40,3 +42,7 @@ export function parseTranscript(md: string): Transcript {
   }
   return t
 }
+
+/** The lines of the speakers being heard. A one-channel file has nobody to mute: all of them. */
+export const visibleSegments = (segments: Segment[], speakers: string[], listen: Listen): Segment[] =>
+  speakers.length > 1 ? segments.filter((s) => heard(listen, s.speaker)) : segments

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseTranscript, transcriptMeta } from './transcript'
+import { parseTranscript, transcriptMeta, visibleSegments } from './transcript'
 
 // Same layout as backend/transcriber/app/markdown.py `to_markdown`.
 const SAMPLE = [
@@ -67,5 +67,17 @@ describe('transcriptMeta', () => {
   it('leaves out what an older transcript does not have', () => {
     expect(transcriptMeta(parseTranscript(SAMPLE))).toBe('Duration 1:02:05 · Cactus Whistle on CPU, 6.1x real time')
     expect(transcriptMeta(parseTranscript(''))).toBe('')
+  })
+})
+
+describe('visibleSegments', () => {
+  const { segments } = parseTranscript(SAMPLE)
+  it('hides the lines of a muted speaker', () => {
+    expect(visibleSegments(segments, ['me', 'others'], 'all')).toHaveLength(2)
+    expect(visibleSegments(segments, ['me', 'others'], 'others').map((s) => s.name)).toEqual(['Others'])
+  })
+  it('shows every line of a one-channel file, whose label may not match its channel', () => {
+    const one = parseTranscript('**[00:00:04] Speaker:** hi').segments
+    expect(visibleSegments(one, ['me'], 'me')).toEqual(one)
   })
 })

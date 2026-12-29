@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { nextTheme, parseTheme, resolveTheme, themeLabel } from './theme'
+import { parseTheme, resolveTheme } from './theme'
 
 describe('parseTheme', () => {
   it('keeps known values', () => {
@@ -22,21 +22,5 @@ describe('resolveTheme', () => {
   it('ignores Windows for an explicit choice', () => {
     expect(resolveTheme('light', true)).toBe('light')
     expect(resolveTheme('dark', false)).toBe('dark')
-  })
-})
-
-describe('nextTheme', () => {
-  it('cycles system -> light -> dark -> system', () => {
-    expect(nextTheme('system')).toBe('light')
-    expect(nextTheme('light')).toBe('dark')
-    expect(nextTheme('dark')).toBe('system')
-  })
-})
-
-describe('themeLabel', () => {
-  it('names each choice', () => {
-    expect(themeLabel('system')).toBe('Theme: match Windows')
-    expect(themeLabel('light')).toBe('Theme: light')
-    expect(themeLabel('dark')).toBe('Theme: dark')
   })
 })

@@ -2,6 +2,7 @@
 // transcriber API on localhost.
 
 import type { Job, LocalRecording } from './recordings'
+import type { Prompt } from './prompts'
 import type { Launch } from './service'
 import type { Peaks } from './waveform'
 
@@ -142,16 +143,22 @@ export const local = {
   },
   /** Deletes the transcript `.md`; the recording stays. */
   deleteTranscript: (id: string) => call<object>(`/api/transcript?id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  /** The summary Markdown, or null when none was made. */
-  async summary(id: string): Promise<string | null> {
-    const r = await fetch(`/api/summary?id=${encodeURIComponent(id)}`)
+  /** The summary made with a prompt (Markdown), or null when none was made. */
+  async summary(id: string, prompt: string): Promise<string | null> {
+    const r = await fetch(`/api/summary?id=${encodeURIComponent(id)}&prompt=${encodeURIComponent(prompt)}`)
     if (r.status === 404) return null
     if (!r.ok) throw new ApiError(`HTTP ${r.status}`, r.status)
     return r.text()
   },
   /** Sends the transcript to the LLM picked for summaries; answers when the summary is written. */
-  summarize: async (id: string, details: { subject: string; attendees: string; absent: string }) =>
-    (await call<{ markdown: string }>('/api/summary', send('POST', { id, ...details }))).markdown,
+  summarize: async (id: string, prompt: string, details: { subject: string; attendees: string; absent: string }) =>
+    (await call<{ markdown: string }>('/api/summary', send('POST', { id, prompt, ...details }))).markdown,
+  /** The summary prompts; `made` is about recording `id`. */
+  prompts: async (id: string) => (await call<{ prompts: Prompt[] }>(`/api/prompts?id=${encodeURIComponent(id)}`)).prompts,
+  /** Changes a prompt, or adds one (empty `id`); answers its id. */
+  savePrompt: async (p: { id: string; name: string; text: string }) => (await call<{ id: string }>('/api/prompts', send('PUT', p))).id,
+  /** Deletes the user's own prompt; resets a built-in one. */
+  deletePrompt: (id: string) => call<object>(`/api/prompts?prompt=${encodeURIComponent(id)}`, { method: 'DELETE' }),
   /**
    * Keeps `[start, end)` seconds of the recording (and its transcript); the rest is deleted.
    * With `speaker`, only that speaker's audio outside the range is silenced; the length stays.
@@ -161,7 +168,7 @@ export const local = {
   /** The per-channel waveform: `n` peaks each; `version` as in `audioUrl`, so a trimmed file is read again. */
   peaks: (id: string, n: number, version = 0) =>
     call<Peaks>(`/api/peaks?id=${encodeURIComponent(id)}&n=${n}${version ? `&v=${version}` : ''}`),
-  /** Deletes the recording with its sidecar, transcript and summary. */
+  /** Deletes the recording with its sidecar, transcript and summaries. */
   deleteRecording: (id: string) => call<object>(`/api/recording?id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
   openFolder: (id?: string) => call<object>('/api/open-folder', send('POST', { id: id ?? null })),
   pickFolder: () => call<{ path: string | null }>('/api/pick-folder', send('POST', {})),

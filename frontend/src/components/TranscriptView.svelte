@@ -1,33 +1,33 @@
 <script lang="ts">
   import { local } from '../lib/api'
   import { fmtTime } from '../lib/format'
-  import { parseTranscript, transcriptMeta, type Transcript } from '../lib/transcript'
+  import type { Listen } from '../lib/listen'
+  import { parseTranscript, transcriptMeta, visibleSegments, type Transcript } from '../lib/transcript'
   import Icon from './Icon.svelte'
-  import Segmented from './Segmented.svelte'
 
   let {
     id,
     transcribed,
     version = null,
-    busy = false,
     time,
     playing,
+    speakers,
+    listen,
     onseek,
-    ondelete,
   }: {
     id: string
     transcribed: boolean
     version?: number | null
-    busy?: boolean
     time: number
     playing: boolean
+    speakers: string[]
+    /** A muted speaker's lines are hidden. */
+    listen: Listen
     onseek: (t: number) => void
-    ondelete: () => void
   } = $props()
 
   let transcript = $state<Transcript | null>(null)
   let loadError = $state('')
-  let filter = $state<'all' | 'me' | 'others'>('all')
   let rows: HTMLElement[] = $state([])
 
   // The parent rebuilds the recording object on every poll, which reruns an
@@ -56,7 +56,7 @@
       })
   })
 
-  const segments = $derived((transcript?.segments ?? []).filter((s) => filter === 'all' || s.speaker === filter))
+  const segments = $derived(visibleSegments(transcript?.segments ?? [], speakers, listen))
 
   // The line being played: the last one that started before now.
   const current = $derived.by(() => {
@@ -76,72 +76,27 @@
   const meta = $derived(transcript ? transcriptMeta(transcript) : '')
 </script>
 
-{#if !transcribed}
-  <div class="mt-5 flex items-start gap-3.5 rounded-xl border border-dashed border-line-strong p-5 text-muted">
-    <Icon name="text" size={22} />
-    <div>
-      {#if busy}
-        <strong class="text-fg">Transcribing…</strong>
-        <p class="mt-1">The transcript appears here when it is done. You can play the recording meanwhile.</p>
-      {:else}
-        <strong class="text-fg">Not transcribed yet</strong>
-        <p class="mt-1">You can still play it above. Use <em>Transcribe</em> beside it in the list to make a transcript.</p>
-      {/if}
-    </div>
-  </div>
-{:else if loadError}
+{#if loadError}
   <div class="hint mt-5"><Icon name="alert" size={16} /> Could not read the transcript: {loadError}</div>
 {:else if !transcript}
   <div class="py-6 text-muted">Loading transcript…</div>
 {:else}
-  {#if busy}
-    <div class="hint hint-neutral mt-5">Transcribing again… this transcript is replaced when it is done.</div>
-  {/if}
-  <div class="mt-5 mb-2 flex flex-wrap items-center justify-between gap-3">
-    <div class="text-[12.5px] text-muted">{meta}</div>
-    <div class="flex items-center gap-2">
-      <Segmented
-        small
-        label="Show"
-        bind:value={filter}
-        options={[
-          { value: 'all', label: 'Both' },
-          { value: 'me', label: 'Me' },
-          { value: 'others', label: 'Others' },
-        ]}
-      />
-      <button class="btn btn-sm hover:enabled:border-danger hover:enabled:text-danger" title="Delete this transcript (the recording stays)" disabled={busy} onclick={ondelete}>
-        <Icon name="trash" size={13} /> Delete
-      </button>
-    </div>
-  </div>
   {#if segments.length === 0}
-    <div class="py-12 text-center text-muted">No speech detected.</div>
+    <div class="py-10 text-muted">{transcript.segments.length ? `No lines from ${listen === 'me' ? 'Me' : 'Others'}.` : 'No speech detected.'}</div>
   {:else}
-    <ol class="m-0 list-none p-0">
+    <ol class="-mx-3.5 mt-4 mb-0 list-none p-0">
       {#each segments as s, i (i + ':' + s.start + s.speaker)}
-        <li
-          bind:this={rows[i]}
-          class={[
-            'grid grid-cols-[56px_1fr] gap-x-2.5 gap-y-1 rounded-lg px-2.5 py-2 transition-colors lg:grid-cols-[62px_64px_1fr]',
-            i === current ? 'bg-sel' : 'hover:bg-panel-2',
-          ]}
-        >
-          <button
-            class="self-start pt-px text-left text-[12.5px] text-muted tabular-nums hover:text-accent hover:underline"
-            title="Play from here"
-            onclick={() => onseek(s.start)}>{fmtTime(s.start)}</button
-          >
-          <span
-            class={[
-              'mt-px max-w-full self-start justify-self-start truncate rounded-full px-2 py-px text-[11.5px] font-semibold',
-              s.speaker === 'me' ? 'bg-me-soft text-me' : 'bg-others-soft text-others',
-            ]}
-            title={s.name}>{s.name}</span
-          >
-          <span class="col-span-2 leading-[1.55] lg:col-span-1">{s.text}</span>
+        <li bind:this={rows[i]} class={['grid grid-cols-[72px_minmax(0,1fr)] gap-x-4 rounded-[10px] px-3.5 py-2', i === current && 'bg-sel']}>
+          <div>
+            <div class={['truncate text-[13px] leading-6 font-semibold', s.speaker === 'me' ? 'text-me' : 'text-others']} title={s.name}>{s.name}</div>
+            <button class="block text-[12.5px] text-muted tabular-nums hover:text-accent hover:underline" title="Play from here" onclick={() => onseek(s.start)}
+              >{fmtTime(s.start)}</button
+            >
+          </div>
+          <div class="text-[15px] leading-6">{s.text}</div>
         </li>
       {/each}
     </ol>
   {/if}
+  {#if meta}<p class="mt-6 text-[12.5px] text-muted">{meta}</p>{/if}
 {/if}

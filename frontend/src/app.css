@@ -124,6 +124,9 @@
   .btn-sm {
     @apply h-[26px] px-2.5 text-[12.5px];
   }
+  .quiet-btn {
+    @apply inline-flex h-9 items-center justify-center rounded-md px-2.5 text-[13px] whitespace-nowrap text-muted hover:enabled:bg-panel-2 hover:enabled:text-fg disabled:opacity-50;
+  }
   .icon-btn {
     @apply inline-grid size-8 place-items-center rounded-md text-muted hover:enabled:bg-panel-2 hover:enabled:text-fg;
   }

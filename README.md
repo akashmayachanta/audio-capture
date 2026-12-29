@@ -27,18 +27,20 @@ meeting), red (recording) or amber (paused).
 
 **Recordings…** and **Settings…** in the tray menu open the AudCap window.
 
-- **Recordings**: recordings by day. Select one to play it (Listen: Both / Me /
-  Others) and read its transcript (click a timestamp to play from there).
-  Under the player, one waveform per speaker (Me, Others) shows who talks when;
-  click or drag on it to play from there.
-  **Transcribe**, **Redo**, **Cancel** and **Delete** are beside each recording.
+- **Recordings**: recordings by day; the lines icon marks the ones with a transcript.
+  Select one to read its transcript (click a timestamp to play from there).
+  The player is at the bottom: one waveform per speaker (Me, Others) shows who talks
+  when. Click or drag on it to play from there. Click **Me** or **Others** to mute that
+  speaker and hide their lines. Next to it: 10 seconds back or forward, speed, volume,
+  and **Transcribe** (**Cancel** while it runs, **Redo** once there is a transcript).
+  **⋯** has Show in folder, Trim, Delete transcript and Delete recording.
   **Trim…** cuts off the start or the end of a recording that ran too long: play
   to a spot, then **Set** the Start or the End there, and **Save trim**. The cut
   audio is deleted for good. The sidecar and the transcript are cut to match.
   Pick **Me** or **Others** in the trim bar to trim one speaker only: their audio
   outside Start–End is muted and their transcript lines there are removed. The
   recording keeps its length, and the other speaker stays as it was.
-  **Summary**, next to Transcript, writes a follow-up email (see [Summaries](#summaries)).
+  **Summary**, next to Transcript, writes an email, minutes and more (see [Summaries](#summaries)).
 - **Settings**, with a menu on the left: **Recording** (capture devices, folder,
   quality), **Auto-record** (meeting apps, timing), **Dictation** (keys, service,
   audio input, fine-tuning, microphone test), **Transcription** (the service
@@ -142,22 +144,25 @@ Either way the transcript is `<name>.md` next to the recording:
 
 ## Summaries
 
-Turns a transcript into a follow-up email: key points, action items, next steps.
+Turns a transcript into a follow-up email, meeting minutes, action items, a status
+update, client requirements or interview notes, or whatever your own prompt asks for.
 
 1. **Settings → Services → + Add service → LLM for summaries**: fill in the address
    (up to `/v1`), key and model of any OpenAI-compatible chat API, then **Test** and
    save. The first LLM you add is picked for summaries; change it in **Settings →
    Transcription → Summaries**.
-2. On a transcribed recording open **Summary**, type the attendees (optional; the
-   transcript only knows Me and Others) and click **Summarize**. Keep the window open
+2. On a transcribed recording open **Summary**, pick a prompt, type the attendees
+   (optional; the transcript only knows Me and Others) and click **Summarize**. Keep the window open
    until it is done.
-3. **Copy email**, then paste into Outlook or a Teams message: bold text, lists and
+3. **Copy**, then paste into Outlook or a Teams message: bold text, lists and
    the table are kept. Notes under “Check before sending”
    are left out.
 
-The transcript, the prompt and the names you type are sent to that service. The
-prompt is `<output_dir>\summary-prompt.md`: edit it in any text editor and the next
-summary uses it. It is created with a default if it is missing.
+The transcript, the prompt and the names you type are sent to that service.
+
+**Edit prompt** changes a prompt, **New prompt** adds your own. They are kept in
+`<output_dir>\summary-prompts`. Each prompt keeps its own summary of a recording. If you
+had changed the old `summary-prompt.md`, it is still used for the follow-up email.
 
 ## Output
 
@@ -166,7 +171,8 @@ summary uses it. It is created with a default if it is missing.
 <output_dir>/2026/10/2026-10-19_1430_Teams.json   sidecar: times, apps, devices, channels, pauses, markers, status
 <output_dir>/2026/10/2026-10-19_1430_Teams.md     transcript, once made
 <output_dir>/2026/10/2026-10-19_1430_Teams.summary.md   summary, once made
-<output_dir>/summary-prompt.md                    the prompt for summaries
+<output_dir>/2026/10/2026-10-19_1430_Teams.summary.minutes.md   one made with another prompt
+<output_dir>/summary-prompts/                     prompts you changed or added
 ```
 
 - Files are `*.part` while recording. After a crash they are finished on the
@@ -242,7 +248,7 @@ only:
 |---|---|
 | `GET recordings` | the list |
 | `GET/PUT/DELETE transcript?id=` | a recording's `.md` |
-| `DELETE recording?id=` | the recording, sidecar, transcript and summary |
+| `DELETE recording?id=` | the recording, sidecar, transcript and summaries |
 | `GET audio?id=` | the `.opus` (Range for seeking) |
 | `GET pcm?id=&ch=&start=&secs=` | one channel as 16 kHz WAV |
 | `GET transcriber`, `POST transcriber/start` | start the local transcriber |

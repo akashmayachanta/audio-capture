@@ -50,13 +50,13 @@ describe('local.summarize', () => {
     const fetch = vi.fn().mockResolvedValue(reply(200, { markdown: 'Hi' }))
     vi.stubGlobal('fetch', fetch)
     const details = { subject: 'S', attendees: 'A, B', absent: '' }
-    await expect(local.summarize('rec', details)).resolves.toBe('Hi')
+    await expect(local.summarize('rec', 'email', details)).resolves.toBe('Hi')
     expect(fetch.mock.calls[0][0]).toBe('/api/summary')
-    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ id: 'rec', ...details })
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ id: 'rec', prompt: 'email', ...details })
   })
   it('has no summary yet on a 404', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(reply(404, { error: 'no summary yet' })))
-    await expect(local.summary('rec')).resolves.toBeNull()
+    await expect(local.summary('rec', 'email')).resolves.toBeNull()
   })
 })
 

@@ -44,3 +44,32 @@ export function sameFolder(a: string, b: string): boolean {
   const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
   return norm(a) === norm(b)
 }
+
+export const isBusy = (r: Row): boolean => r.job?.state === 'queued' || r.job?.state === 'running'
+
+/** What the button in the player does for this recording. */
+export const playerAction = (r: Row): 'transcribe' | 'cancel' | 'redo' => (isBusy(r) ? 'cancel' : r.transcribed ? 'redo' : 'transcribe')
+
+export const progressLabel = (j: Job): string => (j.state === 'queued' ? 'Queued' : `${Math.round(j.progress * 100)}%`)
+
+/** The line beside the date: only what is unusual about the recording. */
+export function note(r: LocalRecording): string {
+  const apps = r.apps.join(', ')
+  const how = r.trigger === 'auto' ? `Recorded automatically${apps && ` from ${apps}`}` : apps && `With ${apps}`
+  return [how, r.status === 'recovered' && 'Recovered after a crash'].filter(Boolean).join(' · ')
+}
+
+/** Why Transcribe can't be used now (null = it can). `uses` is null until the config is read. */
+export function transcribeProblem(s: {
+  uses: 'local' | 'api' | null
+  online: boolean
+  folderMismatch: boolean
+  modelReady: boolean
+  serviceProblem: string
+}): 'loading' | 'service' | 'offline' | 'folder' | 'model' | null {
+  if (s.uses === null) return 'loading'
+  if (s.uses === 'api') return s.serviceProblem ? 'service' : null
+  if (!s.online) return 'offline'
+  if (s.folderMismatch) return 'folder'
+  return s.modelReady ? null : 'model'
+}

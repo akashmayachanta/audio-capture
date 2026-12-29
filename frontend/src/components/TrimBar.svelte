@@ -38,7 +38,7 @@
   }
 </script>
 
-<div class="mt-2 flex flex-wrap items-center gap-x-5 gap-y-2.5 rounded-2xl border border-line bg-panel px-3.5 py-3 text-[13px] shadow-card">
+<div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px]">
   {#if speakers.length > 1}
     <Segmented
       small
@@ -59,7 +59,7 @@
     </div>
   {/each}
   <span class="tabular-nums text-muted">{trimSummary(r, total, target)}</span>
-  <div class="ml-auto flex gap-2">
+  <div class="flex gap-2">
     <button class="btn btn-sm" onclick={oncancel} disabled={busy}>Cancel</button>
     <button class="btn btn-sm btn-primary" onclick={save} disabled={busy || !canSave(r, total)}>{busy ? 'Trimming…' : 'Save trim'}</button>
   </div>

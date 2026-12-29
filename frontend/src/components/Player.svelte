@@ -1,12 +1,13 @@
 <script lang="ts">
   // Plays a recording as-is (Ogg Opus: one channel per speaker). Web Audio routes
   // each channel to both ears, so you don't hear yourself in one ear only, and
-  // Listen picks Both / Me / Others.
+  // `listen` mutes a speaker. The waveform above it is the seek bar.
+  import type { Snippet } from 'svelte'
   import { audioUrl } from '../lib/api'
   import { fmtTime } from '../lib/format'
   import { listenGains, type Listen } from '../lib/listen'
+  import { jump, SPEEDS } from '../lib/playback'
   import Icon from './Icon.svelte'
-  import Segmented from './Segmented.svelte'
 
   let {
     id,
@@ -15,14 +16,27 @@
     playing = $bindable(false),
     version = 0,
     duration = $bindable(0),
-  }: { id: string; speakers: string[]; time?: number; playing?: boolean; version?: number; duration?: number } = $props()
+    listen,
+    trimming = false,
+    children,
+  }: {
+    id: string
+    speakers: string[]
+    time?: number
+    playing?: boolean
+    version?: number
+    duration?: number
+    listen: Listen
+    /** Speed and volume make room for the trim controls. */
+    trimming?: boolean
+    children: Snippet
+  } = $props()
 
   let audio: HTMLAudioElement
   let paused = $state(true)
   let volume = $state(1)
-  let scrub = $state<number | null>(null)
+  let speed = $state(1)
   let error = $state('')
-  let listen = $state<Listen>('all')
 
   let ctx: AudioContext | null = null
   let gains: GainNode[] = []
@@ -40,12 +54,17 @@
   // A new recording. Duration and position reset through the element's own
   // events when `src` changes; setting them here would race those events.
   // Through a derived: the parent rebuilds the recording object on every poll,
-  // and reading `id` directly would cancel a drag on the seek bar each time.
+  // and reading `id` directly would clear the error each time.
   const recId = $derived(id)
   $effect(() => {
     void recId
     error = ''
-    scrub = null
+  })
+
+  // The default too: a new `src` goes back to it.
+  $effect(() => {
+    audio.defaultPlaybackRate = speed
+    audio.playbackRate = speed
   })
 
   $effect(() => {
@@ -104,11 +123,10 @@
     error = `This recording cannot be played here (${audio.error?.message || 'decode error'}).`
   }
 
-  const shown = $derived(scrub ?? time)
-  const pct = $derived(duration > 0 ? (shown / duration) * 100 : 0)
+  const skip = (by: number) => seek(jump(time, by, duration), !paused)
 </script>
 
-<div class="flex flex-wrap items-center gap-3.5 rounded-2xl border border-line bg-panel px-3.5 py-3 shadow-card">
+<div class="mt-2 flex min-h-11 flex-wrap items-center gap-x-1.5 gap-y-2">
   <audio
     bind:this={audio}
     src={audioUrl(id, version)}
@@ -121,7 +139,7 @@
   ></audio>
 
   <button
-    class="grid size-10 flex-none place-items-center rounded-full bg-accent pl-0.5 text-on-accent transition-transform hover:enabled:scale-105 disabled:opacity-40"
+    class="mr-1.5 grid size-10 flex-none place-items-center rounded-full bg-accent text-on-accent hover:enabled:brightness-110 disabled:opacity-40"
     onclick={toggle}
     aria-label={paused ? 'Play' : 'Pause'}
     disabled={!!error}
@@ -129,45 +147,23 @@
     <Icon name={paused ? 'play' : 'pause'} size={paused ? 18 : 20} filled={paused} />
   </button>
 
-  <div class="flex min-w-[220px] flex-1 items-center gap-3">
-    <input
-      class="range"
-      type="range"
-      min="0"
-      max={duration || 0}
-      step="0.1"
-      value={shown}
-      style={`--pct:${pct}%`}
-      aria-label="Seek"
-      disabled={!duration}
-      oninput={(e) => (scrub = Number(e.currentTarget.value))}
-      onchange={(e) => {
-        seek(Number(e.currentTarget.value), !paused)
-        scrub = null
-      }}
-    />
-    <span class="text-[12.5px] whitespace-nowrap tabular-nums">{fmtTime(shown)} <span class="text-muted">/ {fmtTime(duration)}</span></span>
-  </div>
+  <button class="quiet-btn" title="Back 10 seconds" aria-label="Back 10 seconds" disabled={!duration} onclick={() => skip(-10)}>−10 s</button>
+  <button class="quiet-btn" title="Forward 10 seconds" aria-label="Forward 10 seconds" disabled={!duration} onclick={() => skip(10)}>+10 s</button>
+  <span class="ml-2 text-[13px] whitespace-nowrap tabular-nums">{fmtTime(time)} <span class="text-muted">/ {fmtTime(duration)}</span></span>
+  <span class="flex-1"></span>
 
-  {#if speakers.length > 1}
-    <Segmented
-      small
-      label="Listen"
-      bind:value={listen}
-      options={[
-        { value: 'all', label: 'Both' },
-        { value: 'me', label: 'Me' },
-        { value: 'others', label: 'Others' },
-      ]}
-    />
-  {/if}
-
-  <div class="flex items-center gap-0.5">
+  {#if !trimming}
+    <select class="h-[34px] rounded-md bg-panel px-1.5 text-[13px] hover:bg-panel-2" aria-label="Playback speed" bind:value={speed}>
+      {#each SPEEDS as s (s)}<option value={s}>{s}× speed</option>{/each}
+    </select>
+    <div class="mr-3 hidden items-center gap-0.5 lg:flex">
     <button class="icon-btn" aria-label={volume === 0 ? 'Unmute' : 'Mute'} onclick={() => (volume = volume === 0 ? 1 : 0)}>
       <Icon name={volume === 0 ? 'mute' : 'volume'} />
     </button>
     <input class="range w-20 flex-none" type="range" min="0" max="1" step="0.05" bind:value={volume} style={`--pct:${volume * 100}%`} aria-label="Volume" />
-  </div>
+    </div>
+  {/if}
+  {@render children()}
 
   {#if error}
     <div class="flex w-full items-center gap-1.5 text-[12.5px] text-danger"><Icon name="alert" size={15} /> {error}</div>

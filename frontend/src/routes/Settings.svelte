@@ -279,7 +279,10 @@
 
 <div class="grid h-full min-h-0 grid-cols-[212px_1fr] lg:grid-cols-[244px_1fr]">
   <aside class="flex min-h-0 flex-col border-r border-line bg-panel">
-    <h1 class="m-0 px-5 pt-5 pb-3 text-[17px] font-semibold tracking-tight">Settings</h1>
+    <a href="#/recordings" class="mx-2.5 mt-3 flex h-9 items-center gap-2 rounded-lg px-2 text-muted no-underline hover:bg-panel-2 hover:text-fg">
+      <span class="rotate-180"><Icon name="chevron" size={16} /></span>Recordings
+    </a>
+    <h1 class="m-0 px-5 pt-3 pb-3 text-[17px] font-semibold tracking-tight">Settings</h1>
     <nav class="flex flex-col gap-0.5 overflow-y-auto px-2.5" aria-label="Settings sections">
       {#each TABS as section (section.id)}
         {@const current = tab === section.id}

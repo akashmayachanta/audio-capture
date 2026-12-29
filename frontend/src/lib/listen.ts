@@ -12,3 +12,10 @@ export function listenGains(speakers: string[], listen: Listen): [number, number
   }
   return [gain(0), gain(1)]
 }
+
+/** Whether `who` is heard. */
+export const heard = (listen: Listen, who: string): boolean => listen === 'all' || listen === who
+
+/** A click on a speaker: mutes them, or unmutes them. One of the two is always heard. */
+export const toggleSpeaker = (listen: Listen, who: 'me' | 'others'): Listen =>
+  heard(listen, who) ? (who === 'me' ? 'others' : 'me') : 'all'

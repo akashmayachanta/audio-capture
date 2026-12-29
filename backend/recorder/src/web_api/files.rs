@@ -42,6 +42,14 @@ pub fn sibling(opus: &Path, ext: &str) -> PathBuf {
     opus.with_extension(ext)
 }
 
+/// The recording's summaries, one per prompt they were made with (also a deleted one).
+pub fn summaries(opus: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem)) = (opus.parent(), opus.file_stem().and_then(|s| s.to_str())) else { return vec![] };
+    let prefix = format!("{stem}.summary.");
+    let ours = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix) && n.ends_with("md"));
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(ours).collect()
+}
+
 /// One `Range: bytes=…` spec -> inclusive `(start, end)` within `len`.
 pub fn parse_range(header: &str, len: u64) -> Result<(u64, u64), ()> {
     let spec = header.trim().strip_prefix("bytes=").ok_or(())?;
