@@ -1,18 +1,21 @@
-//! What the dictation overlay looks like, as pure pixel maths: a small round
-//! badge with a microphone in it. Listening: a halo and ripples that follow
-//! the voice. Starting the service / transcribing: a light running round the
+//! What the dictation overlay looks like, as pure pixel maths: a small rounded
+//! rectangle. Listening: a live waveform (eleven bars, in the logo red) inside,
+//! with a halo and ripples that follow the voice. Other phases show a microphone. Starting the service / transcribing: a light running round the
 //! rim (amber / indigo). Error: a red flash.
 //! Software-rendered premultiplied BGRA (`0xAARRGGBB`), no dependencies, like `icon.rs`.
 
 use std::f32::consts::TAU;
 
 /// Default size in pixels at 100% display scale; `render` works at any size with the same proportions.
-pub const W: usize = 96;
+pub const W: usize = 144;
 pub const H: usize = 96;
 
-/// Radius of the disc, in design pixels (the window is `H` = 96 of them tall).
-const DISC: f32 = 26.0;
-/// How far the halo reaches beyond the disc at full voice level.
+/// Half the width and height of the badge, and its corner radius, in design
+/// pixels (the window is `H` = 96 of them tall).
+const BADGE_HALF_W: f32 = 46.0;
+const BADGE_HALF_H: f32 = 26.0;
+const BADGE_RADIUS: f32 = 14.0;
+/// How far the halo reaches beyond the badge at full voice level.
 const HALO: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,12 +45,13 @@ type Rgb = [f32; 3];
 /// Premultiplied: r, g, b, a.
 type Px = [f32; 4];
 
-/// The app's colour tokens (`frontend/src/app.css`): me, accent, warn, danger.
+/// Listening: the logo red (`tray::IconKind::Recording`, `build.rs`). The rest are
+/// the app's colour tokens (`frontend/src/app.css`): accent, warn, danger.
 fn phase_colour(phase: Phase, dark: bool) -> Rgb {
     let hex = |h: u32| [(h >> 16 & 0xFF) as f32 / 255.0, (h >> 8 & 0xFF) as f32 / 255.0, (h & 0xFF) as f32 / 255.0];
     match (phase, dark) {
-        (Phase::Listening, true) => hex(0x3ccbb6),
-        (Phase::Listening, false) => hex(0x0f8f7e),
+        (Phase::Listening, true) => hex(0xec4848),
+        (Phase::Listening, false) => hex(0xdc2828),
         (Phase::Transcribing, true) => hex(0x8b95f7),
         (Phase::Transcribing, false) => hex(0x4f5bd5),
         (Phase::Starting, true) => hex(0xe6b04f),
@@ -79,7 +83,7 @@ fn sd_round_rect(x: f32, y: f32, cx: f32, cy: f32, half_w: f32, half_h: f32, rad
 }
 
 /// Signed distance to the microphone glyph, in design pixels, for a point
-/// (x, y) relative to the centre of the disc (y grows downwards). The glyph is
+/// (x, y) relative to the centre of the badge (y grows downwards). The glyph is
 /// 20 wide and 28 tall: head, cradle, stem, base.
 fn sd_mic(x: f32, y: f32) -> f32 {
     const STROKE: f32 = 1.1; // half the line width
@@ -90,6 +94,47 @@ fn sd_mic(x: f32, y: f32) -> f32 {
     let stem = sd_round_rect(x, y, 0.0, 9.5, STROKE, 3.5, STROKE);
     let base = sd_round_rect(x, y, 0.0, 13.0, 5.0, STROKE, STROKE);
     head.min(cradle).min(stem).min(base)
+}
+
+/// How many waveform bars, and how far apart their centres are, in design pixels.
+const BAR_COUNT: usize = 11;
+const BAR_GAP: f32 = 7.5;
+/// Half the width of a bar; also the half-height of a resting bar (a dot).
+const BAR_HALF_W: f32 = 2.2;
+/// Half-height of the tallest bar at full voice.
+const BAR_MAX: f32 = 14.0;
+
+/// Horizontal centre of bar `i`, from the badge centre.
+fn bar_x(i: usize) -> f32 {
+    (i as f32 - (BAR_COUNT - 1) as f32 / 2.0) * BAR_GAP
+}
+
+/// How tall bar `i` may get at full voice, as a share of `BAR_MAX`: the centre tallest.
+fn bar_envelope(i: usize) -> f32 {
+    let u = bar_x(i) / bar_x(BAR_COUNT - 1);
+    0.35 + 0.65 * (1.0 - u * u)
+}
+
+/// Half-heights of the waveform bars: dots when quiet, dancing with the voice.
+/// One level drives them all; a wave runs along them and each bar wobbles at
+/// its own pace, so it reads as a moving waveform.
+fn bar_heights(level: f32, t: f32) -> [f32; BAR_COUNT] {
+    let mut out = [0.0; BAR_COUNT];
+    for (i, h) in out.iter_mut().enumerate() {
+        let k = i as f32;
+        let wobble = 0.5 + 0.5 * (0.6 * (t * (7.0 + 0.9 * k) + k * 1.7).sin() + 0.4 * (t * 9.0 - k * 0.8).sin());
+        let idle = 0.06 * (0.5 + 0.5 * (t * 3.0 - k * 0.6).sin());
+        let a = (level * (0.55 + 0.45 * wobble) + idle).min(1.0);
+        *h = BAR_HALF_W + (BAR_MAX * bar_envelope(i) - BAR_HALF_W) * a;
+    }
+    out
+}
+
+/// Signed distance to the waveform: vertical bars with round ends. Bars never
+/// overlap, so only the nearest one counts.
+fn sd_bars(x: f32, y: f32, heights: &[f32; BAR_COUNT]) -> f32 {
+    let i = (x / BAR_GAP + (BAR_COUNT - 1) as f32 / 2.0).round().clamp(0.0, (BAR_COUNT - 1) as f32) as usize;
+    sd_round_rect(x, y, bar_x(i), 0.0, BAR_HALF_W, heights[i], BAR_HALF_W)
 }
 
 /// Brightness of the rim at `angle` (radians): a light with a fading tail
@@ -113,7 +158,7 @@ pub fn render(scene: &Scene, w: usize, h: usize, out: &mut [u32]) {
     let listening = scene.phase == Phase::Listening;
 
     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-    // The halo outside the disc: a soft glow, wider and stronger with the voice.
+    // The halo outside the badge: a soft glow, wider and stronger with the voice.
     let (glow_reach, glow) = match scene.phase {
         Phase::Listening => (8.0 + 2.0 * (t * 2.0).sin() + (HALO - 10.0) * level, 0.25 + 0.45 * level),
         Phase::Error => (10.0, 0.35 + 0.15 * (t * 8.0).sin()),
@@ -122,14 +167,14 @@ pub fn render(scene: &Scene, w: usize, h: usize, out: &mut [u32]) {
     let ripple_gain = 0.10 + 0.45 * level;
     let body = if scene.dark { px([24.0 / 255.0, 26.0 / 255.0, 33.0 / 255.0], 0.92) } else { px([252.0 / 255.0, 252.0 / 255.0, 253.0 / 255.0], 0.94) };
     let rim_w = 1.5;
-    // The microphone swells a little with the voice.
-    let mic_scale = if listening { 1.0 + 0.10 * level } else { 1.0 };
+    // Listening shows a live waveform in place of the microphone.
+    let bars = bar_heights(level, t);
 
     for y in 0..h {
         for x in 0..w {
-            // Design pixels from the centre of the disc.
+            // Design pixels from the centre of the badge.
             let (dx, dy) = ((x as f32 + 0.5 - cx) / u, (y as f32 + 0.5 - cy) / u);
-            let sd = (dx * dx + dy * dy).sqrt() - DISC;
+            let sd = sd_round_rect(dx, dy, 0.0, 0.0, BADGE_HALF_W, BADGE_HALF_H, BADGE_RADIUS);
             let mut p: Px = [0.0; 4];
             if sd > 0.0 && sd < HALO {
                 if sd < glow_reach {
@@ -158,7 +203,8 @@ pub fn render(scene: &Scene, w: usize, h: usize, out: &mut [u32]) {
                     };
                     p = over(p, px(colour, rim * alpha.clamp(0.0, 1.0) * cover));
                 }
-                let mic = (0.5 - sd_mic(dx / mic_scale, dy / mic_scale) * mic_scale * u).clamp(0.0, 1.0);
+                let glyph = if listening { sd_bars(dx, dy, &bars) } else { sd_mic(dx, dy) };
+                let mic = (0.5 - glyph * u).clamp(0.0, 1.0);
                 if mic > 0.0 {
                     let (c, alpha) = match scene.phase {
                         Phase::Listening | Phase::Error => (colour, 0.95),
@@ -254,43 +300,78 @@ mod tests {
         let loud = frame(&listening(1.0, 0.4));
         assert_ne!(quiet, loud);
         assert!(ink(&loud) > ink(&quiet), "{} vs {}", ink(&loud), ink(&quiet));
-        // Outside the disc: only the halo is there, and it reaches further when loud.
-        let (x, y) = (W / 2 + 38, H / 2);
+        // Outside the badge: only the halo is there, and it reaches further when loud.
+        let (x, y) = (W / 2, H / 2 - 36);
         assert!(alpha(at(&loud, x, y)) > alpha(at(&quiet, x, y)) + 10, "{:#x} vs {:#x}", at(&loud, x, y), at(&quiet, x, y));
     }
 
     #[test]
-    fn it_is_a_small_round_badge() {
-        assert_eq!(W, H);
-        assert!(W <= 96);
+    fn it_is_a_small_rounded_rectangle() {
+        assert!(W > H && H <= 96);
         let f = frame(&listening(1.0, 0.3));
         // Nothing reaches the middle of an edge, even at full level.
         for (x, y) in [(0, H / 2), (W - 1, H / 2), (W / 2, 0), (W / 2, H - 1)] {
             assert_eq!(at(&f, x, y), 0, "edge {x},{y}");
         }
-        // The disc is as tall as it is wide.
         let solid = |x: usize, y: usize| alpha(at(&f, x, y)) > 200;
-        assert!(solid(W / 2 - 22, H / 2) && solid(W / 2 + 22, H / 2) && solid(W / 2, H / 2 - 22) && solid(W / 2, H / 2 + 22));
+        // Wider than tall.
+        assert!(solid(W / 2 - 42, H / 2) && solid(W / 2 + 42, H / 2) && solid(W / 2, H / 2 - 22) && solid(W / 2, H / 2 + 22));
+        assert!(!solid(W / 2, H / 2 - 30), "not as tall as it is wide");
+        // Rounded corners, but square enough to fill out near them.
+        assert!(solid(W / 2 - 40, H / 2 - 20) && solid(W / 2 + 40, H / 2 + 20));
+    }
+
+    fn bright(f: &[u32], x: usize, y: usize) -> u32 {
+        let (r, g, b) = channels(at(f, x, y));
+        r + g + b
+    }
+
+    #[test]
+    fn listening_shows_a_waveform_that_grows_with_the_voice() {
+        let (cx, cy) = (W / 2, H / 2);
+        let quiet = frame(&listening(0.0, 0.4));
+        let loud = frame(&listening(1.0, 0.4));
+        // Quiet: short bars, so above the middle it is just the badge.
+        assert!(bright(&quiet, cx, cy) > 300, "the middle bar is always there");
+        assert!(bright(&quiet, cx, cy - 7) < 150, "quiet bar is short: {:#x}", at(&quiet, cx, cy - 7));
+        // Loud: the middle bar reaches well above the centre.
+        assert!(bright(&loud, cx, cy - 7) > 300, "loud bar is tall: {:#x}", at(&loud, cx, cy - 7));
+        // Eleven bars across, 7.5 apart: the outer ones sit at ±37.5, with gaps of badge between.
+        for x in [cx - 38, cx - 30, cx - 15, cx - 8, cx + 8, cx + 15, cx + 30, cx + 37] {
+            assert!(bright(&loud, x, cy) > 300, "bar at {x}: {:#x}", at(&loud, x, cy));
+        }
+        for x in [cx - 4, cx + 4, cx - 11, cx + 11, cx - 34, cx + 34] {
+            assert!(bright(&loud, x, cy) < 150, "gap at {x}: {:#x}", at(&loud, x, cy));
+        }
+        // No microphone base while listening.
+        assert!(bright(&quiet, cx - 4, cy + 13) < 150);
+    }
+
+    #[test]
+    fn the_waveform_dances_at_a_steady_level() {
+        assert_ne!(frame(&listening(0.6, 0.0)), frame(&listening(0.6, 0.15)));
     }
 
     #[test]
     fn a_microphone_sits_in_the_middle() {
-        let f = frame(&Scene { phase: Phase::Listening, level: 0.0, t: 0.0, dark: true, fade: 1.0 });
+        // While listening the waveform replaces it; other phases show the microphone.
+        let f = frame(&Scene { phase: Phase::Error, level: 0.0, t: 0.0, dark: true, fade: 1.0 });
         let bright = |x: usize, y: usize| {
             let (r, g, b) = channels(at(&f, x, y));
             r + g + b
         };
         let (cx, cy) = (W / 2, H / 2);
-        // Head, stem and base are drawn in the phase colour on the dark disc.
+        // Head, stem and base are drawn in the phase colour on the dark badge.
         for (x, y) in [(cx, cy - 6), (cx, cy + 10), (cx - 3, cy + 13), (cx + 3, cy + 13)] {
             assert!(bright(x, y) > 300, "mic at {x},{y}: {:#x}", at(&f, x, y));
         }
-        // Beside the head and under the base it is just the disc.
+        // Beside the head and under the base it is just the badge.
         for (x, y) in [(cx - 16, cy - 6), (cx + 16, cy - 6), (cx, cy + 20)] {
             assert!(bright(x, y) < 150, "disc at {x},{y}: {:#x}", at(&f, x, y));
         }
-        let (r, g, b) = channels(at(&f, cx, cy - 6));
-        assert!(g > r && b > r, "the mic is teal while listening: {r} {g} {b}");
+        let l = frame(&listening(0.0, 0.0));
+        let (r, g, b) = channels(at(&l, cx, cy));
+        assert!(r > g + 60 && r > b + 60, "the waveform is the logo red while listening: {r} {g} {b}");
     }
 
     #[test]
@@ -334,7 +415,7 @@ mod tests {
         let (r, g, b) = phase(Phase::Starting);
         assert!(r > b + 10.0 && g > b + 5.0, "starting is amber: {r} {g} {b}");
         let (r, g, b) = phase(Phase::Listening);
-        assert!(g > r && b > r, "listening is the teal 'me' colour: {r} {g} {b}");
+        assert!(r > 2.0 * g && r > 2.0 * b, "listening is the logo red: {r} {g} {b}");
         let (r, g, b) = phase(Phase::Transcribing);
         assert!(b > g, "transcribing is the indigo accent: {r} {g} {b}");
     }
@@ -343,7 +424,7 @@ mod tests {
     fn light_and_dark_differ() {
         let dark = frame(&Scene { dark: true, ..listening(0.5, 0.0) });
         let light = frame(&Scene { dark: false, ..listening(0.5, 0.0) });
-        assert!(ink(&light) > ink(&dark), "the light disc is brighter");
+        assert!(ink(&light) > ink(&dark), "the light badge is brighter");
     }
 
     #[test]

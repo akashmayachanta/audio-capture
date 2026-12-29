@@ -3,11 +3,15 @@
   import Icon from '../components/Icon.svelte'
   import Player from '../components/Player.svelte'
   import RecordingList from '../components/RecordingList.svelte'
-  import ServiceButton from '../components/ServiceButton.svelte'
-  import TranscriptView from '../components/TranscriptView.svelte'
-  import { local, transcriber } from '../lib/api'
   import Segmented from '../components/Segmented.svelte'
-  import { loadEngine, pickEngine, saveEngine, type Engine } from '../lib/engine'
+  import ServiceButton from '../components/ServiceButton.svelte'
+  import SummaryView from '../components/SummaryView.svelte'
+  import TranscriptView from '../components/TranscriptView.svelte'
+  import TrimBar from '../components/TrimBar.svelte'
+  import Waveform from '../components/Waveform.svelte'
+  import type { TrimRange, TrimTarget } from '../lib/trim'
+  import { local, transcriber } from '../lib/api'
+  import { recordingsRoute, summaryProblem } from '../lib/connections'
   import { fmtDuration } from '../lib/format'
   import { mergeRecordings, sameFolder, type Job, type LocalRecording } from '../lib/recordings'
   import type { createTranscriber } from '../lib/transcriber.svelte'
@@ -23,21 +27,30 @@
   let time = $state(0)
   let playing = $state(false)
   let player: Player | undefined = $state()
+  let audioSecs = $state(0)
+  // Trim bar: open for one recording; `versions` reloads a trimmed file in the player.
+  let trimFor = $state<string | null>(null)
+  let trimBusy = $state(false)
+  // The open bar's choice, shaded on the waveforms.
+  let trimRange = $state<TrimRange | undefined>()
+  let trimTarget = $state<TrimTarget>('both')
+  let versions = $state<Record<string, number>>({})
 
-  // Speech API (OpenAI-compatible, set up in Settings): its jobs run in the tray.
+  // Speech-server jobs run in the tray. Which service Transcribe uses is set in
+  // Settings → Transcription and read from the config here (not from the tray, whose
+  // web server may be off); `uses` is null until the config is read.
   let apiJobs = $state<Job[]>([])
-  let apiConfigured = $state(false)
-  let apiModel = $state('')
   let apiError = $state('')
-  let chosen = $state<string | null>(loadEngine())
+  let apiProblem = $state('')
+  let uses = $state<'local' | 'api' | null>(null)
   let apiActive = new Set<number>()
+  let view = $state<'transcript' | 'summary'>('transcript')
+  let noSummary = $state('')
 
   async function pollSpeech() {
     try {
       const r = await local.speechJobs()
       apiJobs = r.jobs
-      apiConfigured = r.configured
-      apiModel = r.model
       apiError = ''
     } catch (e) {
       apiError = (e as Error).message
@@ -48,7 +61,18 @@
     if (finished) void refresh()
   }
 
+  async function readService() {
+    try {
+      const { config } = await local.getConfig()
+      ;({ uses, problem: apiProblem } = recordingsRoute(config))
+      noSummary = summaryProblem(config)
+    } catch (e) {
+      loadError = (e as Error).message
+    }
+  }
+
   async function refresh() {
+    void readService()
     try {
       const r = await local.recordings()
       recordings = r.recordings
@@ -101,19 +125,15 @@
   const t = $derived(tx.current)
   const rows = $derived(mergeRecordings(recordings, [...(t.online ? (t.state?.jobs ?? []) : []), ...apiJobs]))
   const rec = $derived(rows.find((r) => r.id === selected) ?? null)
+  const busy = $derived(rec?.job?.state === 'queued' || rec?.job?.state === 'running')
   const folderMismatch = $derived(!!(t.online && t.state && outputDir && !sameFolder(t.state.recordings_dir, outputDir)))
   const modelReady = $derived(!!t.state?.engine.active)
-  const engine = $derived<Engine>(pickEngine(chosen, apiConfigured, t.online))
-  const canTranscribe = $derived(engine === 'api' ? apiConfigured : t.online && modelReady && !folderMismatch)
-
-  function chooseEngine(e: Engine) {
-    chosen = e
-    saveEngine(e)
-  }
+  const apiReady = $derived(!apiProblem)
+  const canTranscribe = $derived(uses === 'api' ? apiReady : uses === 'local' && t.online && modelReady && !folderMismatch)
 
   function transcribe(id: string) {
     return act(async () => {
-      if (engine === 'api') {
+      if (uses === 'api') {
         await local.speechTranscribe(id)
         await pollSpeech()
       } else await transcriber.transcribe(id)
@@ -139,6 +159,24 @@
     }
   }
 
+  function openTrim(id: string) {
+    trimRange = undefined
+    trimTarget = 'both'
+    trimFor = id
+  }
+
+  async function saveTrim(id: string, r: TrimRange, target: TrimTarget) {
+    trimBusy = true
+    player?.pause()
+    await act(async () => {
+      await local.trim(id, r.start, r.end, target === 'both' ? undefined : target)
+      versions[id] = Date.now()
+      trimFor = null
+      await refresh()
+    })
+    trimBusy = false
+  }
+
   function deleteTranscript(id: string) {
     if (!confirm('Delete this transcript? The recording is kept, and you can transcribe it again.')) return
     void act(async () => {
@@ -150,7 +188,7 @@
   function deleteRecording(id: string) {
     const r = rows.find((x) => x.id === id)
     const what = r ? [r.started || r.file, r.apps.join(', ')].filter(Boolean).join(' · ') : id
-    const extra = r?.transcribed ? ' and its transcript' : ''
+    const extra = r?.transcribed ? ' with its transcript and summary' : ''
     if (!confirm(`Delete the recording ${what}${extra}? This cannot be undone.`)) return
     void act(async () => {
       try {
@@ -177,23 +215,21 @@
     </header>
 
     <div class="flex flex-col gap-1.5 px-3 [&:not(:empty)]:pb-1.5">
-      {#if apiConfigured}
-        <div class="flex items-center gap-2 text-[12.5px] text-muted">
-          <span class="flex-1">Transcribe with</span>
-          <Segmented
-            small
-            label="Transcribe with"
-            bind:value={() => engine, (v: Engine) => chooseEngine(v)}
-            options={[
-              { value: 'local', label: 'Transcriber' },
-              { value: 'api', label: apiModel || 'Speech API' },
-            ]}
-          />
-        </div>
-      {/if}
-      {#if engine === 'api'}
+      {#if uses === null}
+        <!-- Waiting for the tray: no hints until it answers. -->
         {#if apiError}
           <div class="hint"><Icon name="alert" size={16} /> {apiError}</div>
+        {/if}
+      {:else if uses === 'api'}
+        {#if apiError}
+          <div class="hint"><Icon name="alert" size={16} /> {apiError}</div>
+        {:else if !apiReady}
+          <div class="hint">
+            <Icon name="alert" size={16} />
+            <span
+              ><a href="#/settings/transcription">Set up the service in Settings → Transcription.</a>{#if apiProblem}<br />{apiProblem}{/if}</span
+            >
+          </div>
         {/if}
       {:else if !t.online}
         <div class="hint hint-neutral items-center">
@@ -251,16 +287,60 @@
         <button class="rounded-full border border-line bg-panel px-2.5 py-0.5 text-accent hover:border-accent" onclick={() => act(() => local.openFolder(rec.id))}
           >Show in folder</button
         >
+        <button
+          class="rounded-full border border-line bg-panel px-2.5 py-0.5 text-accent hover:enabled:border-accent disabled:opacity-40"
+          title={busy ? 'Wait for the transcription to finish' : 'Cut off the start or the end, for both speakers or one'}
+          disabled={busy || !audioSecs || trimFor === rec.id}
+          onclick={() => openTrim(rec.id)}>Trim…</button
+        >
       </div>
       <div class="sticky -top-[22px] z-20 -mt-2 bg-linear-to-b from-bg from-85% to-transparent py-2">
-        <Player bind:this={player} id={rec.id} speakers={rec.speakers} bind:time bind:playing />
+        <Player bind:this={player} id={rec.id} speakers={rec.speakers} version={versions[rec.id] ?? 0} bind:time bind:playing bind:duration={audioSecs} />
+        <Waveform
+          id={rec.id}
+          speakers={rec.speakers}
+          version={versions[rec.id] ?? 0}
+          {time}
+          duration={audioSecs}
+          onseek={(s) => player?.seek(s, playing)}
+          trim={trimFor === rec.id && trimRange ? { range: trimRange, target: trimTarget } : null}
+        />
+        {#if trimFor === rec.id && audioSecs}
+          <TrimBar
+            total={audioSecs}
+            {time}
+            speakers={rec.speakers}
+            bind:range={trimRange}
+            bind:target={trimTarget}
+            busy={trimBusy || busy}
+            onsave={(r, target) => saveTrim(rec.id, r, target)}
+            oncancel={() => (trimFor = null)}
+            onseek={(s) => player?.seek(s, false)}
+          />
+        {/if}
       </div>
-      <TranscriptView
-        id={rec.id}
-        transcribed={rec.transcribed}
-        version={rec.transcript_mtime}
-        busy={rec.job?.state === 'queued' || rec.job?.state === 'running'}
-        {time} {playing} onseek={(s) => player?.seek(s)} ondelete={() => deleteTranscript(rec.id)} />
+      {#if rec.transcribed}
+        <div class="mt-4 mb-3">
+          <Segmented
+            label="View"
+            bind:value={view}
+            options={[
+              { value: 'transcript', label: 'Transcript' },
+              { value: 'summary', label: 'Summary' },
+            ]}
+          />
+        </div>
+      {/if}
+      {#if rec.transcribed && view === 'summary'}
+        <SummaryView id={rec.id} problem={noSummary} transcribing={busy} />
+      {:else}
+        <TranscriptView
+          id={rec.id}
+          transcribed={rec.transcribed}
+          version={rec.transcript_mtime}
+          {busy}
+          {time} {playing} onseek={(s) => player?.seek(s)} ondelete={() => deleteTranscript(rec.id)} />
+      {/if}
     {:else if loaded}
       <div class="px-6 py-12 text-center text-muted">Select a recording.</div>
     {/if}

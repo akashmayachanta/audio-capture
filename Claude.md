@@ -19,14 +19,17 @@ Run all build commands from PowerShell. In Git Bash, `/usr/bin/link` replaces MS
 
 | Task | Command |
 | --- | --- |
-| Build (frontend + debug exe) | `.\build.ps1 -Dev` |
+| Build (frontend + release exe) | `.\build.ps1` |
+| Deploy (install + start) | `.\copy-release.bat` |
 | All tests | `.\build.ps1 -Test` |
 | Rust tests | `cargo test --lib` in `backend/recorder` |
 | Frontend tests | `npm test` in `frontend` |
 | Hardware tests | `cargo test --lib -- --ignored` |
 
-- Use debug builds while you work. Release builds use LTO and need much RAM.
-- The exe is in `backend\recorder\target\x86_64-pc-windows-msvc\{debug,release}\audcap.exe`.
+- After you finish a feature and its tests pass, wait 30 seconds, then run `.\build.ps1` yourself (PowerShell: `Start-Sleep 30; .\build.ps1`). Report whether it succeeded.
+- `build.ps1` builds release only. The user deploys, so after the build tell them to run `.\copy-release.bat`. Do not suggest debug builds.
+- Release builds use LTO and need much RAM. For a quick check of your own, `cargo build` (debug) still works.
+- The exe is in `backend\recorder\target\x86_64-pc-windows-msvc\release\audcap.exe` (`debug\` for a plain `cargo build`).
 - If you run `cargo` without `build.ps1`, set these first:
 
   ```powershell

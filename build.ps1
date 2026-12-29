@@ -12,16 +12,13 @@
 .EXAMPLE
     .\build.ps1                 # release build -> backend\recorder\target\x86_64-pc-windows-msvc\release\audcap.exe
     .\build.ps1 -Test -Start    # run unit tests, build, then start the tray
-    .\build.ps1 -Dev            # quick debug build -> backend\recorder\target\x86_64-pc-windows-msvc\debug\audcap.exe
-    .\build.ps1 -Jobs 4         # fewer cores (default: half the logical processors)
+    .\build.ps1 -Jobs 4         # fewer cores (default: 10 of every 14 logical processors)
     .\copy-release.bat          # copy the release exe to C:\Drive\Software\Apps\audio-capture and start it
 
     If scripts are blocked: powershell -ExecutionPolicy Bypass -File .\build.ps1
 #>
 [CmdletBinding()]
 param(
-    # Debug build (fast, no LTO) instead of release.
-    [switch]$Dev,
     # Run the frontend tests and `cargo test --lib` first; stop if they fail.
     [switch]$Test,
     # Kill running AudCap processes instead of stopping. An open recording is
@@ -30,7 +27,7 @@ param(
     # Start the tray from the new exe when done.
     [switch]$Start,
     # Parallel jobs for cargo, rustc and the libopus C build. 0 = CARGO_BUILD_JOBS
-    # if set, else half the logical processors (all of them made the machine stall).
+    # if set, else 10 of every 14 logical processors (all of them made the machine stall).
     [int]$Jobs = 0
 )
 
@@ -38,13 +35,19 @@ $ErrorActionPreference = 'Stop'
 $crateDir = Join-Path $PSScriptRoot 'backend\recorder'
 $frontendDir = Join-Path $PSScriptRoot 'frontend'
 
-# The script changes folders; put the caller back where they were, even on failure.
+# The script changes folders and env vars; put the caller's back, even on failure.
+# Otherwise the next run in the same session reads this run's CARGO_BUILD_JOBS
+# as the user's choice, and CFLAGS gains another /FS each time.
+$savedEnv = @{}
+foreach ($name in 'CARGO_BUILD_JOBS', 'CMAKE_BUILD_PARALLEL_LEVEL', 'CMAKE_GENERATOR', 'CFLAGS', 'RC_PATH', 'PATH') {
+    $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
 Push-Location
 try {
 
 if ($Jobs -le 0) {
     $Jobs = if ($env:CARGO_BUILD_JOBS -as [int]) { [int]$env:CARGO_BUILD_JOBS }
-            else { [Math]::Max(1, [int][Math]::Floor([Environment]::ProcessorCount / 2)) }
+            else { [Math]::Max(1, [int][Math]::Floor([Environment]::ProcessorCount * 10 / 14)) }
 }
 # cargo hands these out as jobserver tokens to rustc (also its LTO/codegen threads)
 # and to the cmake crate (NUM_JOBS); CMAKE_BUILD_PARALLEL_LEVEL caps Ninja directly too.
@@ -137,9 +140,8 @@ if (-not $stale) {
 if ($stale) { Invoke-Npm run build } else { Write-Host 'Frontend unchanged; skipping npm run build.' }
 Set-Location $crateDir
 
-$profileDir = if ($Dev) { 'debug' } else { 'release' }
 # .cargo\config.toml sets [build] target, so cargo writes under target\<triple>\.
-$exe = Join-Path $crateDir "target\x86_64-pc-windows-msvc\$profileDir\audcap.exe"
+$exe = Join-Path $crateDir 'target\x86_64-pc-windows-msvc\release\audcap.exe'
 
 $running = @(Get-Process audcap -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
 if ($running.Count -gt 0) {
@@ -156,9 +158,9 @@ if ($Test) {
     Invoke-Cargo test --lib
 }
 
-Write-Host "Building ($profileDir)..."
+Write-Host 'Building (release)...'
 $sw = [Diagnostics.Stopwatch]::StartNew()
-if ($Dev) { Invoke-Cargo build } else { Invoke-Cargo build --release }
+Invoke-Cargo build --release
 $sw.Stop()
 
 $size = (Get-Item $exe).Length / 1MB
@@ -170,4 +172,7 @@ if ($Start) {
 }
 } finally {
     Pop-Location
+    foreach ($name in $savedEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process')
+    }
 }

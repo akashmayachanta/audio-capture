@@ -29,11 +29,45 @@ meeting), red (recording) or amber (paused).
 
 - **Recordings**: recordings by day. Select one to play it (Listen: Both / Me /
   Others) and read its transcript (click a timestamp to play from there).
+  Under the player, one waveform per speaker (Me, Others) shows who talks when;
+  click or drag on it to play from there.
   **Transcribe**, **Redo**, **Cancel** and **Delete** are beside each recording.
-- **Settings**, in three tabs: **Recording** (capture devices, folder, quality,
-  auto-record apps, hotkeys, start with Windows), **Dictation** (keys, engine,
-  speech margin, microphone test) and **Transcription** (speech API, the local
-  transcriber's models). **Save** writes `config.toml`; the tray picks it up right away.
+  **Trim…** cuts off the start or the end of a recording that ran too long: play
+  to a spot, then **Set** the Start or the End there, and **Save trim**. The cut
+  audio is deleted for good. The sidecar and the transcript are cut to match.
+  Pick **Me** or **Others** in the trim bar to trim one speaker only: their audio
+  outside Start–End is muted and their transcript lines there are removed. The
+  recording keeps its length, and the other speaker stays as it was.
+  **Summary**, next to Transcript, writes a follow-up email (see [Summaries](#summaries)).
+- **Settings**, with a menu on the left: **Recording** (capture devices, folder,
+  quality), **Auto-record** (meeting apps, timing), **Dictation** (keys, service,
+  audio input, fine-tuning, microphone test), **Transcription** (the service
+  recordings use, the LLM for summaries, the local transcriber's models), **Services** (the speech
+  servers and LLMs), **Shortcuts** (all global hotkeys) and **General** (start with Windows,
+  theme). **Save** writes `config.toml`; the tray picks it up right away.
+- The window opens maximised.
+
+## Services
+
+Set each speech server up once on **Settings → Services**, then pick one per
+feature: **Dictation → Service** and **Transcription → Service**. **This PC**
+means the local transcriber. **+ Add service** has presets:
+
+| Preset | Type | Fills in |
+|---|---|---|
+| Groq | HTTP | `https://api.groq.com/openai/v1`, `whisper-large-v3-turbo` |
+| OpenAI | HTTP | `https://api.openai.com/v1`, `whisper-1` |
+| Office speech service | WebSocket | (address: e.g. `ws://10.10.64.23:3050/v1`) |
+| Claude | Claude | your Claude Code sign-in (dictation only) |
+| Other OpenAI-compatible server | HTTP | `faster-whisper-large-v3` |
+| LLM for summaries | LLM | (address and chat model; summaries only, never speech to text) |
+
+An HTTP or LLM service needs an address and a model. A WebSocket service needs only an
+address (`ws://` or `wss://`; an old `http://` one still works): an empty API key sends none, an empty model lets the server pick its
+default. **Test** on each card checks it. A service can't be deleted while
+Dictation, Transcription or Summaries uses it. Only HTTP services can transcribe
+recordings. Old config files (`[speech_api]`, the dictation server fields,
+`[claude]`) are turned into services the first time AudCap reads them.
 
 ## Dictation
 
@@ -41,26 +75,36 @@ meeting), red (recording) or amber (paused).
 |---|---|
 | Hold **Right Alt**, speak, release | the text is pasted where the cursor is |
 | Double-tap **Right Alt** | hands-free until you double-tap again |
+| **Ctrl+Alt+D** | starts or stops hands-free dictation (change it in Settings → Dictation) |
 | **Esc** | cancels |
 
-A round microphone badge shows the state (listening, transcribing, error).
-Dictation uses the local transcriber; if it isn't running, the first dictation
-starts it. The tray's **Speech service** menu starts, stops or switches its
-model. Keys and paste mode are in **Settings → Dictation**. Phrases end at
+A rounded badge shows the state: a red moving waveform while it listens, a microphone
+while it transcribes or on an error.
+With **Service: This PC** dictation uses the local transcriber; if it isn't
+running, the first dictation starts it. The tray's **Speech service** menu starts, stops or switches its
+model; its title shows the transcriber's state. The tray's **Dictation service**
+and **Transcription service** menus switch between This PC and the services on
+**Settings → Services**; the one in use is ticked. Keys and paste mode are in **Settings → Dictation**. Phrases end at
 pauses: speech has to be **Speech margin** dB (default 10) above the room's
-noise, which AudCap measures as you talk. **Test microphone** on the same tab
+noise, which AudCap measures as you talk. **Audio input** can be the microphone or **System audio** (what your speakers play), for dictating from a video or a call. **Test microphone** on the same page
 shows the level, the noise floor and the threshold live. Clips are kept in
 `<output_dir>\dictation\` unless you turn off **Keep the audio**.
+
+Dictation can use any service instead (see [Services](#services)). With an
+HTTP service, **Send each phrase while I talk** sends phrases as you go (off: the
+whole dictation in one request when you stop). With a WebSocket or Claude
+service, the text streams back while you talk; in hands-free mode it is pasted
+as it comes (hold-to-talk pastes on release). **Test** checks the service.
 
 ## Transcription
 
 Nothing is transcribed by itself: click **Transcribe** on a recording. The mic
 and system channels are transcribed separately, so every line is **Me** or
-**Others**. When both options below are set up, **Transcribe with** on the
-Recordings page picks one.
+**Others**. **Settings → Transcription → Service** decides which of the two
+below does it.
 
 **Local transcriber** (`backend\transcriber\`, Python, [uv](https://docs.astral.sh/uv/)).
-Start it with **Start** in Settings → Transcription (it keeps running after the
+Pick **Service: This PC**. Start it with **Start** in Settings → Transcription (it keeps running after the
 window closes), or by hand:
 
 ```powershell
@@ -76,11 +120,10 @@ graphics when available). Its own settings are in
 `%LOCALAPPDATA%\AudCap\transcriber`. It must read the same folder AudCap saves
 to.
 
-**Speech API**: any OpenAI-compatible `/audio/transcriptions` endpoint (OpenAI,
-Groq, a local Whisper server). Enter the base URL, API key and model in
-Settings → Speech API and press **Test connection**. Dictation can use it too
-(Settings → Dictation → **Transcribe with: Speech API**): the whole dictation
-goes in one request when you stop talking, so the transcriber isn't needed. The tray sends each
+**An HTTP service**: any OpenAI-compatible `/audio/transcriptions` endpoint
+(OpenAI, Groq, a local Whisper server), set up on Settings → Services and picked
+as the Transcription service. A Whisper Max server gets the whole recording as
+one meeting job. For any other server the tray sends each
 speaker's audio in pieces of up to 10 minutes, skipping silence. Models that
 don't return timestamps (e.g. `gpt-4o-transcribe`) get 30-second pieces
 instead. Jobs run in the tray, one at a time, and keep going after the window
@@ -97,12 +140,33 @@ Either way the transcript is `<name>.md` next to the recording:
 **[00:01:25] Others:** Hi, can you hear me?
 ```
 
+## Summaries
+
+Turns a transcript into a follow-up email: key points, action items, next steps.
+
+1. **Settings → Services → + Add service → LLM for summaries**: fill in the address
+   (up to `/v1`), key and model of any OpenAI-compatible chat API, then **Test** and
+   save. The first LLM you add is picked for summaries; change it in **Settings →
+   Transcription → Summaries**.
+2. On a transcribed recording open **Summary**, type the attendees (optional; the
+   transcript only knows Me and Others) and click **Summarize**. Keep the window open
+   until it is done.
+3. **Copy email**, then paste into Outlook or a Teams message: bold text, lists and
+   the table are kept. Notes under “Check before sending”
+   are left out.
+
+The transcript, the prompt and the names you type are sent to that service. The
+prompt is `<output_dir>\summary-prompt.md`: edit it in any text editor and the next
+summary uses it. It is created with a default if it is missing.
+
 ## Output
 
 ```
 <output_dir>/2026/10/2026-10-19_1430_Teams.opus   Ogg Opus, 48 kHz (L = mic, R = system)
 <output_dir>/2026/10/2026-10-19_1430_Teams.json   sidecar: times, apps, devices, channels, pauses, markers, status
 <output_dir>/2026/10/2026-10-19_1430_Teams.md     transcript, once made
+<output_dir>/2026/10/2026-10-19_1430_Teams.summary.md   summary, once made
+<output_dir>/summary-prompt.md                    the prompt for summaries
 ```
 
 - Files are `*.part` while recording. After a crash they are finished on the
@@ -135,6 +199,7 @@ start_stop = "ctrl+alt+R"
 pause = "ctrl+alt+P"
 split = "ctrl+alt+S"
 marker = "ctrl+alt+M"
+dictation = "ctrl+alt+D"       # hands-free start / stop
 
 [dictation]
 enabled = true
@@ -143,13 +208,26 @@ toggle_key = "RightAlt"        # double-tap; "" = off
 keep_audio = true
 max_secs = 300
 paste_mode = "live"            # live = as you speak (hands-free); end = all at once
-engine = "local"               # local = the transcriber; api = [speech_api], whole clip on release
+service = "local"              # "local" = the transcriber on this PC, or a [[connections]] id
+api_phrases = true             # HTTP service: send each phrase while you talk
 noise_margin_db = 10           # speech must be this many dB above the room noise (3-30)
 
-[speech_api]                   # empty = not set up
-base_url = ""                  # e.g. "https://api.openai.com/v1"
+[transcription]
+service = "whisper-max"        # what Transcribe uses: "local" or an HTTP [[connections]] id
+
+[summary]
+service = ""                   # an LLM [[connections]] id; "" = none
+
+[[connections]]                # one per service (Settings → Services)
+id = "whisper-max"             # stable; a rename keeps it
+name = "Whisper Max"
+kind = "http"                  # http (OpenAI-compatible) | ws (WebSocket) | claude | llm (summaries only)
+                               # ws addresses are ws:// or wss://
+base_url = "http://10.10.64.84:82/v1"
 api_key = ""
-model = ""                     # e.g. "whisper-1"
+model = "faster-whisper-large-v3"   # optional for ws
+language = "en"                # "" = auto-detect
+config_dir = ""                # claude only: the Claude Code folder; "" = the default sign-in
 ```
 
 Logs: `%APPDATA%\AudCap\logs` (`AUDCAP_LOG=debug` for more).
@@ -164,12 +242,12 @@ only:
 |---|---|
 | `GET recordings` | the list |
 | `GET/PUT/DELETE transcript?id=` | a recording's `.md` |
-| `DELETE recording?id=` | the recording, sidecar and transcript |
+| `DELETE recording?id=` | the recording, sidecar, transcript and summary |
 | `GET audio?id=` | the `.opus` (Range for seeking) |
 | `GET pcm?id=&ch=&start=&secs=` | one channel as 16 kHz WAV |
 | `GET transcriber`, `POST transcriber/start` | start the local transcriber |
-| `GET/PUT speech/settings`, `POST speech/test` | the speech API settings |
-| `GET speech/jobs`, `POST speech/transcribe`, `POST speech/cancel` | speech API jobs |
+| `GET/PUT speech/settings`, `POST speech/test` | the HTTP service recordings use (the Transcription one, else the first HTTP service); PUT edits it in place and never changes which service a feature uses. `speech/test` tests any service (body = a `[[connections]]` entry; no `kind` = http) |
+| `GET speech/jobs`, `POST speech/transcribe`, `POST speech/cancel` | speech-server jobs; `speech/jobs` also gives `uses` (`local`/`api`), `name` and `problem` for Settings → Transcription's choice |
 
 ## Layout
 
@@ -195,5 +273,5 @@ cd frontend; npm test                   # UI unit tests
 ```
 
 Quit AudCap from the tray before rebuilding: Windows locks the running exe.
-`build.ps1` options: `-Dev` (debug build), `-Test`, `-Start`, `-Force` (kill a
-running AudCap).
+`build.ps1` options: `-Test`, `-Start`, `-Force` (kill a running AudCap),
+`-Jobs`.

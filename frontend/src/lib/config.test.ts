@@ -12,12 +12,14 @@ const base: Config = {
   trigger_apps: ['Teams', 'Zoom'],
   release_grace_secs: 10,
   min_duration_secs: 30,
-  hotkeys: { start_stop: 'ctrl+alt+R', pause: 'ctrl+alt+P', split: 'ctrl+alt+S', marker: 'ctrl+alt+M' },
+  hotkeys: { start_stop: 'ctrl+alt+R', pause: 'ctrl+alt+P', split: 'ctrl+alt+S', marker: 'ctrl+alt+M', dictation: 'ctrl+alt+D' },
   start_with_windows: false,
   transcriber_dir: '',
   web_port: 8766,
-  speech_api: { base_url: '', api_key: '', model: '', language: 'en' },
-  dictation: { enabled: true, hold_key: 'RightAlt', toggle_key: 'RightAlt', keep_audio: true, max_secs: 300, paste_mode: 'live', engine: 'local', noise_margin_db: 10, api_phrases: true, mic_ready: 'off', min_phrase_secs: 0 },
+  connections: [],
+  transcription: { service: 'local' },
+  summary: { service: '' },
+  dictation: { enabled: true, hold_key: 'RightAlt', toggle_key: 'RightAlt', keep_audio: true, max_secs: 300, paste_mode: 'live', service: 'local', noise_margin_db: 10, api_phrases: true, mic_ready: 'off', min_phrase_secs: 0, source: 'mic' },
 }
 
 test('an untouched form takes everything from the file', () => {

@@ -241,8 +241,8 @@ fn display_scale() -> f32 {
     }
 }
 
-/// Apps follow the user's "app mode" setting.
-fn system_uses_dark_theme() -> bool {
+/// Apps follow the user's "app mode" setting. Also the settings window's colour before its page paints.
+pub(crate) fn system_uses_dark_theme() -> bool {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     RegKey::predef(HKEY_CURRENT_USER)

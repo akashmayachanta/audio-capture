@@ -15,6 +15,7 @@ pub fn parse_bindings(cfg: &config::Hotkeys) -> Vec<(MenuCommand, Result<HotKey>
         (MenuCommand::PauseResume, &cfg.pause),
         (MenuCommand::Split, &cfg.split),
         (MenuCommand::Marker, &cfg.marker),
+        (MenuCommand::Dictate, &cfg.dictation),
     ]
     .into_iter()
     .filter(|(_, s)| !s.trim().is_empty())
@@ -49,7 +50,7 @@ impl Hotkeys {
     }
 
     pub fn command_for(&self, id: u32) -> Option<MenuCommand> {
-        self.bound.iter().find(|(hk, _)| hk.id() == id).map(|(_, c)| *c)
+        self.bound.iter().find(|(hk, _)| hk.id() == id).map(|(_, c)| c.clone())
     }
 }
 
@@ -61,12 +62,13 @@ mod tests {
     #[test]
     fn default_bindings_parse() {
         let b = parse_bindings(&config::Hotkeys::default());
-        assert_eq!(b.len(), 4);
+        assert_eq!(b.len(), 5);
+        assert_eq!(*b[4].1.as_ref().unwrap(), HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyD));
         let (cmd, hk) = &b[0];
         assert_eq!(*cmd, MenuCommand::StartStop);
         assert_eq!(*hk.as_ref().unwrap(), HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyR));
-        let cmds: Vec<_> = b.iter().map(|(c, _)| *c).collect();
-        assert_eq!(cmds, vec![MenuCommand::StartStop, MenuCommand::PauseResume, MenuCommand::Split, MenuCommand::Marker]);
+        let cmds: Vec<_> = b.iter().map(|(c, _)| c.clone()).collect();
+        assert_eq!(cmds, vec![MenuCommand::StartStop, MenuCommand::PauseResume, MenuCommand::Split, MenuCommand::Marker, MenuCommand::Dictate]);
         assert!(b.iter().all(|(_, hk)| hk.is_ok()));
     }
 
@@ -77,6 +79,7 @@ mod tests {
             pause: "ctrl+alt+nonsense".into(),
             split: "F9".into(),
             marker: " ".into(),
+            dictation: String::new(),
         };
         let b = parse_bindings(&cfg);
         assert_eq!(b.len(), 2);

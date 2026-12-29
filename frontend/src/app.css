@@ -137,6 +137,23 @@
     @apply bg-panel-2 text-muted;
   }
 
+  /* A summary's rendered Markdown (lib/summary.ts). */
+  .summary {
+    @apply leading-[1.6];
+  }
+  .summary :is(p, ul, ol, table, h3) {
+    @apply my-2.5;
+  }
+  .summary h3 {
+    @apply text-[15px] font-semibold;
+  }
+  .summary ol {
+    @apply list-decimal pl-6;
+  }
+  .summary ul {
+    @apply list-disc pl-6;
+  }
+
   /* Range sliders: filled up to --pct. */
   .range {
     @apply h-[18px] min-w-0 flex-1 cursor-pointer appearance-none bg-transparent;

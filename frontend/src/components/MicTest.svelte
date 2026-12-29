@@ -121,5 +121,7 @@
         >
       </div>
     </div>
+  {:else if !error}
+    <p class="m-0 text-[12.5px] text-muted">Press Start test, then talk.</p>
   {/if}
 </Card>

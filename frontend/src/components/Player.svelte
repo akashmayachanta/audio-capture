@@ -13,10 +13,11 @@
     speakers,
     time = $bindable(0),
     playing = $bindable(false),
-  }: { id: string; speakers: string[]; time?: number; playing?: boolean } = $props()
+    version = 0,
+    duration = $bindable(0),
+  }: { id: string; speakers: string[]; time?: number; playing?: boolean; version?: number; duration?: number } = $props()
 
   let audio: HTMLAudioElement
-  let duration = $state(0)
   let paused = $state(true)
   let volume = $state(1)
   let scrub = $state<number | null>(null)
@@ -90,6 +91,10 @@
     if (andPlay) void play()
   }
 
+  export function pause() {
+    audio.pause()
+  }
+
   function toggle() {
     if (paused) void play()
     else audio.pause()
@@ -106,7 +111,7 @@
 <div class="flex flex-wrap items-center gap-3.5 rounded-2xl border border-line bg-panel px-3.5 py-3 shadow-card">
   <audio
     bind:this={audio}
-    src={audioUrl(id)}
+    src={audioUrl(id, version)}
     preload="metadata"
     bind:paused
     bind:currentTime={time}

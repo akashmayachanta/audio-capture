@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::audio::device::DeviceInfo;
 use crate::config::{Config, KNOWN_APPS};
+use crate::connections::{recordings_route, speech_connection, summary_connection, Connection, Kind, RecordingsRoute};
 pub use crate::transcriber::LaunchStatus;
 
 /// What the API needs from the window process (devices, dialogs, Explorer,
@@ -86,9 +87,16 @@ pub fn handle(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
             Method::DELETE => delete_transcript(host, req),
             _ => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
         },
+        "summary" => match *m {
+            Method::GET => summary(host, req),
+            Method::POST => summarize(host, req.body()),
+            _ => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        },
         "recording" => only(Method::DELETE, &|| delete_recording(host, req)),
+        "trim" => only(Method::POST, &|| trim(host, req.body())),
         "audio" => only(Method::GET, &|| audio(host, req)),
         "pcm" => only(Method::GET, &|| pcm(host, req)),
+        "peaks" => only(Method::GET, &|| peaks(host, req)),
         "open-folder" => only(Method::POST, &|| open_folder(host, req.body())),
         "pick-folder" => only(Method::POST, &|| {
             let picked = host.pick_folder(&output_dir(host));
@@ -114,8 +122,8 @@ pub fn handle(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
             Method::PUT => put_speech_settings(host, req.body()),
             _ => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
         },
-        "speech/test" => only(Method::POST, &|| match serde_json::from_slice::<crate::config::SpeechApi>(req.body()) {
-            Ok(cfg) => ok_json(serde_json::to_value(crate::speech_api::test(&cfg)).unwrap()),
+        "speech/test" => only(Method::POST, &|| match serde_json::from_slice::<Connection>(req.body()) {
+            Ok(c) => speech_test(&c.sanitized()),
             Err(e) => error(StatusCode::BAD_REQUEST, &format!("invalid settings: {e}")),
         }),
         "speech/jobs" | "speech/transcribe" | "speech/cancel" => {
@@ -185,21 +193,69 @@ fn put_config(host: &dyn Host, body: &[u8]) -> Resp {
     }
 }
 
-/// `[speech_api]` with `configured`.
+/// Any kind of connection, tried with the values sent (saved or not):
+/// `{ok, message, latency_ms, text}` (`message`/`latency_ms` as daily-driver reads them).
+fn speech_test(c: &Connection) -> Resp {
+    // What's missing first (e.g. no address), in the Services tab's words, for every kind.
+    // An http one without a URL keeps `speech_api::test`'s own text, which daily-driver shows.
+    let missing = c.problem().filter(|_| c.kind() != Kind::Http);
+    let (ok, message, latency_ms) = match c.kind() {
+        _ if missing.is_some() => (false, missing.unwrap(), 0),
+        Kind::Http => {
+            let t = crate::speech_api::test(&c.speech_api());
+            (t.ok, t.message, t.latency_ms)
+        }
+        Kind::Ws => {
+            let t = crate::dictation::ws_stt::test(&c.speech_api());
+            (t.ok, t.text, 0)
+        }
+        Kind::Claude => {
+            let t = crate::dictation::claude_stt::test(&crate::claude_auth::resolve_dir(&c.claude_voice()));
+            (t.ok, t.text, 0)
+        }
+        Kind::Llm => {
+            let (ok, text) = crate::summary::test(c);
+            (ok, text, 0)
+        }
+        Kind::Unknown => (false, c.problem().unwrap_or_default(), 0),
+    };
+    let text = if ok && c.kind() == Kind::Http { format!("{message} ({latency_ms} ms)") } else { message.clone() };
+    ok_json(json!({ "ok": ok, "message": message, "latency_ms": latency_ms, "text": text }))
+}
+
+/// The recordings http connection (see `speech_connection`) as `{base_url, api_key, model,
+/// language, configured}`; the defaults with `configured: false` when there is none.
 fn speech_settings(c: &Config) -> Resp {
-    let mut v = serde_json::to_value(&c.speech_api).unwrap();
-    v["configured"] = json!(c.speech_api.configured());
+    let conn = speech_connection(&c.connections, &c.transcription.service);
+    let api = conn.map(Connection::speech_api).unwrap_or_default();
+    let mut v = serde_json::to_value(&api).unwrap();
+    v["configured"] = json!(conn.is_some_and(|c| c.problem().is_none()));
     ok_json(v)
 }
 
-/// Saves `[speech_api]` only; the rest of config.toml stays as it is.
+/// Updates the recordings http connection in place (or adds "Speech API" when there is
+/// none); which service Dictation and Transcription use never changes here.
 fn put_speech_settings(host: &dyn Host, body: &[u8]) -> Resp {
     let api = match serde_json::from_slice::<crate::config::SpeechApi>(body) {
         Ok(a) => a.sanitized(),
         Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid settings: {e}")),
     };
     let mut c = Config::load_or_create(&host.config_path());
-    c.speech_api = api;
+    let id = speech_connection(&c.connections, &c.transcription.service).map(|x| x.id.clone());
+    let index = match id.and_then(|id| c.connections.iter().position(|x| x.id == id)) {
+        Some(i) => i,
+        None => {
+            let taken = |id: &str| c.connections.iter().any(|x| x.id == id);
+            let id = std::iter::once("speech-api".to_string()).chain((2..).map(|n| format!("speech-api-{n}"))).find(|id| !taken(id)).unwrap();
+            c.connections.push(Connection { id, name: "Speech API".into(), kind: "http".into(), ..Connection::default() });
+            c.connections.len() - 1
+        }
+    };
+    let conn = &mut c.connections[index];
+    conn.base_url = api.base_url;
+    conn.api_key = api.api_key;
+    conn.model = api.model;
+    conn.language = api.language;
     match c.save(&host.config_path()) {
         Ok(()) => speech_settings(&c),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not save: {e}")),
@@ -218,10 +274,28 @@ fn speech_jobs(host: &dyn Host, jobs: &crate::speech_api::Jobs, route: &str, bod
         job_id: u64,
     }
     let c = Config::load_or_create(&host.config_path());
+    let conn = speech_connection(&c.connections, &c.transcription.service);
     match route {
-        "speech/jobs" => ok_json(json!({ "jobs": jobs.list(), "configured": c.speech_api.configured(), "model": c.speech_api.model })),
+        "speech/jobs" => {
+            // `configured`/`model`: the server `/api/speech/transcribe` uses (daily-driver);
+            // `uses`/`name`/`problem`: what Transcribe on the Recordings page does.
+            let (uses, name, problem) = match recordings_route(&c.connections, &c.transcription.service) {
+                Ok(RecordingsRoute::Local) => ("local", String::new(), String::new()),
+                Ok(RecordingsRoute::Api(x)) => ("api", x.name.clone(), x.problem().unwrap_or_default()),
+                Err(e) => ("api", String::new(), e),
+            };
+            ok_json(json!({
+                "jobs": jobs.list(),
+                "configured": conn.is_some_and(|x| x.problem().is_none()),
+                "model": conn.map(|x| x.model.clone()).unwrap_or_default(),
+                "uses": uses,
+                "name": name,
+                "problem": problem,
+            }))
+        }
         "speech/transcribe" => match serde_json::from_slice::<Transcribe>(body) {
-            Ok(t) => match jobs.submit(&c.output_dir, &t.id, &c.speech_api) {
+            Ok(_) if conn.is_none() => error(StatusCode::CONFLICT, "No speech server is set up. Add one in Settings → Services."),
+            Ok(t) => match jobs.submit(&c.output_dir, &t.id, &conn.unwrap().speech_api()) {
                 Ok(job) => ok_json(serde_json::to_value(job).unwrap()),
                 Err(e) if e == "no such recording" => error(StatusCode::NOT_FOUND, &e),
                 Err(e) => error(StatusCode::CONFLICT, &e),
@@ -246,6 +320,47 @@ fn transcript(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
     match std::fs::read(files::sibling(&opus, "md")) {
         Ok(bytes) => response(StatusCode::OK, "text/markdown; charset=utf-8", bytes),
         Err(_) => error(StatusCode::NOT_FOUND, "not transcribed yet"),
+    }
+}
+
+/// The recording's summary (Markdown), when one was made.
+fn summary(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
+    let Some(opus) = recording(host, req) else { return not_found() };
+    match std::fs::read(files::sibling(&opus, crate::summary::EXT)) {
+        Ok(bytes) => response(StatusCode::OK, "text/markdown; charset=utf-8", bytes),
+        Err(_) => error(StatusCode::NOT_FOUND, "no summary yet"),
+    }
+}
+
+/// `{id, subject?, attendees?, absent?}`: sends the transcript to the LLM picked for
+/// summaries and answers `{markdown}` when it is done (minutes, for a slow model). Window
+/// only: other local apps can't send transcripts out.
+fn summarize(host: &dyn Host, body: &[u8]) -> Resp {
+    #[derive(Deserialize)]
+    struct Body {
+        id: String,
+        #[serde(flatten)]
+        details: crate::summary::Details,
+    }
+    let b: Body = match serde_json::from_slice(body) {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}")),
+    };
+    let c = Config::load_or_create(&host.config_path());
+    let Some(opus) = files::resolve_recording(&c.output_dir, &b.id) else { return not_found() };
+    let Some(rec) = crate::recordings::list(&c.output_dir).iter().map(|r| files::recording_json(&c.output_dir, r)).find(|r| r.id == b.id) else {
+        return not_found();
+    };
+    let Ok(md) = std::fs::read_to_string(files::sibling(&opus, "md")) else {
+        return error(StatusCode::CONFLICT, "Transcribe the recording first.");
+    };
+    let llm = match summary_connection(&c.connections, &c.summary.service) {
+        Ok(llm) => llm,
+        Err(e) => return error(StatusCode::CONFLICT, &e),
+    };
+    match crate::summary::summarize(&c.output_dir, &opus, &rec, &md, llm, &b.details) {
+        Ok(markdown) => ok_json(json!({ "markdown": markdown })),
+        Err(e) => error(StatusCode::BAD_GATEWAY, &e),
     }
 }
 
@@ -305,17 +420,72 @@ fn delete_transcript(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
     }
 }
 
-/// Deletes the recording with its sidecar and transcript. The `.opus` goes
+/// Deletes the recording with its sidecar, transcript and summary. The `.opus` goes
 /// first: if it is in use nothing is removed.
 fn delete_recording(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
     let Some(opus) = recording(host, req) else { return not_found() };
     if let Err(e) = std::fs::remove_file(&opus) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not delete the recording: {e}"));
     }
-    for ext in ["json", "md"] {
+    for ext in ["json", "md", crate::summary::EXT] {
         let _ = std::fs::remove_file(files::sibling(&opus, ext));
     }
     ok_json(json!({}))
+}
+
+/// Trims a recording to `[start, end)` seconds (with its sidecar and
+/// transcript); the cut audio is gone. With `speaker` (`me` / `others`) only
+/// that speaker's audio outside the range is silenced and the length stays.
+/// Answers the new length.
+fn trim(host: &dyn Host, body: &[u8]) -> Resp {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        id: String,
+        start: f64,
+        end: f64,
+        #[serde(default)]
+        speaker: Option<String>,
+    }
+    let b: Body = match serde_json::from_slice(body) {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}")),
+    };
+    let ch = match b.speaker.as_deref() {
+        None => None,
+        Some("me") => Some(0),
+        Some("others") => Some(1),
+        Some(other) => return error(StatusCode::BAD_REQUEST, &format!("unknown speaker {other:?}")),
+    };
+    let Some(opus) = files::resolve_recording(&output_dir(host), &b.id) else { return not_found() };
+    let result = match ch {
+        None => crate::trim::trim_files(&opus, b.start, b.end),
+        Some(ch) => crate::trim::trim_speaker_files(&opus, ch, b.start, b.end),
+    };
+    match result {
+        Ok(secs) => ok_json(json!({ "duration_secs": secs })),
+        // File trouble is ours; anything else is about the range or the file's contents.
+        Err(e) if e.root_cause().downcast_ref::<std::io::Error>().is_some() => {
+            error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not trim the recording: {e:#}"))
+        }
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// Most buckets `GET /api/peaks` returns per channel.
+const MAX_PEAKS: usize = 4000;
+
+/// `?id=&n=`: the waveform, `{secs, channels: [[peak 0..1; n]; channels]}` (n default 1000).
+fn peaks(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
+    let Some(opus) = recording(host, req) else { return not_found() };
+    let n = query_param(req.uri().query().unwrap_or(""), "n").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1000).clamp(1, MAX_PEAKS);
+    let file = match std::fs::File::open(&opus) {
+        Ok(f) => std::io::BufReader::new(f),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not open the recording: {e}")),
+    };
+    match crate::audio::peaks::peaks(file, n) {
+        Ok(p) => ok_json(json!(p)),
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
 }
 
 fn audio(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
@@ -457,6 +627,12 @@ mod tests {
         }
         fn out(&self) -> PathBuf {
             self.dir.path().join("rec")
+        }
+        /// Changes the saved config.
+        fn edit(&self, f: impl FnOnce(&mut Config)) {
+            let mut c = Config::load_or_create(&self.config_path());
+            f(&mut c);
+            c.save(&self.config_path()).unwrap();
         }
         fn recording(&self, rel: &str, bytes: &[u8]) -> PathBuf {
             let p = self.out().join(rel);
@@ -662,6 +838,83 @@ mod tests {
         assert_eq!(r.status(), 404);
     }
 
+    /// Answers one request with `body`; the thread gives back the request's body.
+    fn fake_llm(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+        let seen = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = server::read_request(&mut std::io::BufReader::new(s.try_clone().unwrap())).unwrap();
+            let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            assert_eq!(req.uri().path(), "/v1/chat/completions");
+            String::from_utf8(req.into_body()).unwrap()
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn a_summary_is_made_from_the_transcript_and_kept() {
+        let host = FakeHost::new();
+        let opus = host.recording("a.opus", b"OggS");
+        std::fs::write(opus.with_extension("md"), "# Transcript: a\n\n- **Date:** x\n\n---\n\n**[00:00:01] Me:** hello there\n").unwrap();
+        std::fs::write(host.out().join("summary-prompt.md"), "MY PROMPT").unwrap();
+        let (url, seen) = fake_llm(200, r#"{"choices":[{"message":{"content":" Hi Ann, "}}]}"#);
+        host.edit(|c| {
+            c.connections = vec![service("l", "llm", &url)];
+            c.summary.service = "l".into();
+        });
+        let get = format!("{BASE}/api/summary?id=a.opus");
+        assert_eq!(handle(&host, &req("GET", &get, "")).status(), 404, "none yet");
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/summary"), r#"{"id":"a.opus","attendees":"Ann"}"#));
+        assert_eq!((r.status().as_u16(), json(&r)["markdown"].as_str()), (200, Some("Hi Ann,")));
+        let sent: serde_json::Value = serde_json::from_str(&seen.join().unwrap()).unwrap();
+        assert_eq!((sent["model"].as_str(), sent["messages"][0]["content"].as_str()), (Some("m"), Some("MY PROMPT")));
+        let user = sent["messages"][1]["content"].as_str().unwrap();
+        assert!(user.contains("Attendees: Ann") && user.contains("hello there"), "{user}");
+        assert_eq!(handle(&host, &req("GET", &get, "")).body(), b"Hi Ann,");
+        // It goes with the recording.
+        assert!(host.out().join("a.summary.md").is_file());
+        assert_eq!(handle(&host, &req("DELETE", &format!("{BASE}/api/recording?id=a.opus"), "")).status(), 200);
+        assert!(!host.out().join("a.summary.md").exists());
+        assert!(host.out().join("summary-prompt.md").is_file());
+    }
+
+    #[test]
+    fn a_summary_says_what_is_missing() {
+        let host = FakeHost::new();
+        let opus = host.recording("a.opus", b"OggS");
+        let post = |id: &str| {
+            let r = handle(&host, &req("POST", &format!("{BASE}/api/summary"), &format!(r#"{{"id":"{id}"}}"#)));
+            (r.status().as_u16(), json(&r)["error"].as_str().unwrap().to_string())
+        };
+        assert_eq!(post("../a.opus").0, 404);
+        assert_eq!(post("a.opus"), (409, "Transcribe the recording first.".into()));
+        std::fs::write(opus.with_extension("md"), "**[00:00:01] Me:** hi\n").unwrap();
+        assert_eq!(post("a.opus"), (409, "Add an LLM in Settings → Services, then pick it in Settings → Transcription → Summaries.".into()));
+        let (url, _seen) = fake_llm(401, r#"{"error":{"message":"bad key"}}"#);
+        host.edit(|c| {
+            c.connections = vec![service("l", "llm", &url)];
+            c.summary.service = "l".into();
+        });
+        assert_eq!(post("a.opus"), (502, "bad key".into()));
+        assert!(!opus.with_extension("summary.md").exists());
+    }
+
+    #[test]
+    fn other_apps_can_not_ask_for_a_summary() {
+        assert!(!server::ROUTES.contains(&"summary"));
+    }
+
+    #[test]
+    fn an_llm_service_is_tested_with_a_chat_request() {
+        let host = FakeHost::new();
+        let (url, _seen) = fake_llm(200, r#"{"choices":[{"message":{"content":"OK"}}]}"#);
+        let body = serde_json::to_string(&service("l", "llm", &url)).unwrap();
+        let v = json(&handle(&host, &req("POST", &format!("{BASE}/api/speech/test"), &body)));
+        assert_eq!((v["ok"].as_bool(), v["text"].as_str()), (Some(true), Some("Connected to m")), "{v}");
+    }
+
     #[test]
     fn delete_transcript_removes_only_the_md() {
         let host = FakeHost::new();
@@ -677,6 +930,10 @@ mod tests {
         assert_eq!(handle(&host, &req("POST", &uri, "")).status(), 405);
     }
 
+    fn service(id: &str, kind: &str, url: &str) -> crate::connections::Connection {
+        crate::connections::Connection { id: id.into(), name: id.to_uppercase(), kind: kind.into(), base_url: url.into(), model: "m".into(), language: "en".into(), ..Default::default() }
+    }
+
     #[test]
     fn speech_settings_round_trip_without_touching_the_rest() {
         let host = FakeHost::new();
@@ -687,16 +944,74 @@ mod tests {
         let v = json(&r);
         assert_eq!((v["base_url"].as_str(), v["configured"].as_bool()), (Some("https://api.openai.com/v1"), Some(true)));
         let saved = Config::load_or_create(&host.config_path());
-        assert_eq!(saved.speech_api.model, "whisper-1");
         assert_eq!(saved.output_dir, host.out(), "the rest is kept");
         assert_eq!(handle(&host, &req("PUT", &uri, "{nope")).status(), 400);
     }
 
     #[test]
-    fn speech_test_checks_the_values_sent() {
+    fn speech_settings_get_uses_transcription_connection() {
+        let host = FakeHost::new();
+        host.edit(|c| {
+            c.connections = vec![service("w", "ws", "http://w/v1"), service("a", "http", "http://a/v1"), service("b", "http", "http://b/v1")];
+            c.transcription.service = "b".into();
+        });
+        let uri = format!("{BASE}/api/speech/settings");
+        assert_eq!(json(&handle(&host, &req("GET", &uri, "")))["base_url"], "http://b/v1");
+        host.edit(|c| c.transcription.service = "local".into());
+        let v = json(&handle(&host, &req("GET", &uri, "")));
+        assert_eq!((v["base_url"].as_str(), v["configured"].as_bool()), (Some("http://a/v1"), Some(true)));
+    }
+
+    #[test]
+    fn speech_settings_put_updates_in_place_and_keeps_services() {
+        let host = FakeHost::new();
+        host.edit(|c| {
+            c.connections = vec![service("a", "http", "http://a/v1")];
+            c.transcription.service = "local".into();
+            c.dictation.service = "a".into();
+        });
+        let r = handle(&host, &req("PUT", &format!("{BASE}/api/speech/settings"), r#"{"base_url":"http://a/v1","model":"turbo","language":"de"}"#));
+        assert_eq!(r.status(), 200);
+        let c = Config::load_or_create(&host.config_path());
+        assert_eq!(c.connections.len(), 1, "no connection added");
+        assert_eq!((c.connections[0].id.as_str(), c.connections[0].model.as_str(), c.connections[0].language.as_str()), ("a", "turbo", "de"));
+        assert_eq!((c.transcription.service.as_str(), c.dictation.service.as_str()), ("local", "a"));
+    }
+
+    #[test]
+    fn speech_settings_put_creates_when_none() {
+        let host = FakeHost::new();
+        host.edit(|c| c.connections = vec![service("speech-api", "ws", "http://w/v1")]);
+        let r = handle(&host, &req("PUT", &format!("{BASE}/api/speech/settings"), r#"{"base_url":"http://n/v1","model":"m"}"#));
+        assert_eq!(r.status(), 200);
+        let c = Config::load_or_create(&host.config_path());
+        let added = &c.connections[1];
+        assert_eq!((added.id.as_str(), added.name.as_str(), added.kind.as_str(), added.base_url.as_str()), ("speech-api-2", "Speech API", "http", "http://n/v1"));
+        assert_eq!((c.transcription.service.as_str(), c.dictation.service.as_str()), ("local", "local"));
+    }
+
+    #[test]
+    fn speech_test_without_kind_is_http() {
         let host = FakeHost::new();
         let v = json(&handle(&host, &req("POST", &format!("{BASE}/api/speech/test"), r#"{"base_url":"","model":""}"#)));
         assert_eq!(v["ok"], false);
+        assert_eq!(v["message"], "Fill in the base URL and the model name.");
+        assert_eq!(v["text"], "Fill in the base URL and the model name.");
+        assert_eq!(v["latency_ms"], 0);
+    }
+
+    #[test]
+    fn speech_test_shows_the_problem_first() {
+        let host = FakeHost::new();
+        let v = json(&handle(&host, &req("POST", &format!("{BASE}/api/speech/test"), r#"{"name":"W","kind":"ws","base_url":""}"#)));
+        assert_eq!((v["ok"].as_bool(), v["text"].as_str()), (Some(false), Some("Set the address of “W” in Settings → Services.")));
+    }
+
+    #[test]
+    fn speech_test_of_an_unknown_kind_says_so() {
+        let host = FakeHost::new();
+        let v = json(&handle(&host, &req("POST", &format!("{BASE}/api/speech/test"), r#"{"name":"DG","kind":"deepgram"}"#)));
+        assert_eq!((v["ok"].as_bool(), v["text"].as_str()), (Some(false), Some("“DG” needs a newer version of AudCap.")));
     }
 
     #[test]
@@ -704,8 +1019,8 @@ mod tests {
         let host = FakeHost::new();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"sk-ant-secret","expiresAt":1}}"#).unwrap();
-        let body = format!(r#"{{"config_dir":{}}}"#, serde_json::to_string(dir.path()).unwrap());
-        let r = handle(&host, &req("POST", &format!("{BASE}/api/claude/test"), &body));
+        let body = format!(r#"{{"kind":"claude","config_dir":{}}}"#, serde_json::to_string(dir.path()).unwrap());
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/speech/test"), &body));
         assert_eq!(r.status(), 200);
         let text = String::from_utf8_lossy(r.body()).to_string();
         assert!(!text.contains("sk-ant-secret"), "{text}");
@@ -715,17 +1030,22 @@ mod tests {
     #[test]
     fn claude_test_trims_a_pasted_folder() {
         let host = FakeHost::new();
-        let r = handle(&host, &req("POST", &format!("{BASE}/api/claude/test"), r#"{"config_dir":" \"C:\\nope-audcap\\\" "}"#));
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/speech/test"), r#"{"kind":"claude","config_dir":" \"C:\\nope-audcap\\\" "}"#));
         let v = json(&r);
         assert_eq!(v["ok"], false);
         assert!(v["text"].as_str().unwrap().contains(r"C:\nope-audcap."), "{v}");
     }
 
     #[test]
-    fn claude_info_gives_the_default_folder() {
+    fn dictation_test_route_is_gone() {
         let host = FakeHost::new();
-        let v = json(&handle(&host, &req("GET", &format!("{BASE}/api/claude"), "")));
-        assert!(!v["default_dir"].as_str().unwrap().is_empty());
+        let body = serde_json::to_string(&Config::default()).unwrap();
+        assert_eq!(handle(&host, &req("POST", &format!("{BASE}/api/dictation/test"), &body)).status(), 404);
+    }
+
+    #[test]
+    fn the_tray_server_does_not_route_dictation_test() {
+        assert!(!crate::web_api::server::ROUTES.iter().any(|r| r.starts_with("dictation")));
     }
 
     #[test]
@@ -772,8 +1092,22 @@ mod tests {
         let r = handle(&host, &req("POST", &format!("{BASE}/api/speech/transcribe"), r#"{"id":"a.opus"}"#));
         assert_eq!(r.status(), 409, "not set up");
         assert_eq!(handle(&host, &req("GET", &format!("{BASE}/api/speech/transcribe"), "")).status(), 405);
+        assert_eq!(json(&r)["error"], "No speech server is set up. Add one in Settings → Services.");
         let v = json(&handle(&host, &req("POST", &format!("{BASE}/api/speech/cancel"), r#"{"job_id":7}"#)));
         assert_eq!(v["cancelled"], false);
+        // `uses` says what Transcribe on the Recordings page does.
+        let jobs = |host: &JobHost| json(&handle(host, &req("GET", &format!("{BASE}/api/speech/jobs"), "")));
+        let v = jobs(&host);
+        assert_eq!((v["uses"].as_str(), v["name"].as_str(), v["problem"].as_str()), (Some("local"), Some(""), Some("")));
+        host.0.edit(|c| {
+            c.connections = vec![service("h", "http", "http://h/v1"), service("w", "ws", "http://w/v1")];
+            c.transcription.service = "h".into();
+        });
+        let v = jobs(&host);
+        assert_eq!((v["uses"].as_str(), v["name"].as_str(), v["configured"].as_bool(), v["model"].as_str()), (Some("api"), Some("H"), Some(true), Some("m")));
+        host.0.edit(|c| c.transcription.service = "w".into());
+        let v = jobs(&host);
+        assert_eq!((v["uses"].as_str(), v["problem"].as_str()), (Some("api"), Some("“W” can't transcribe recordings. Pick another in Settings → Transcription.")));
         // Without a queue (the window), job requests go to forward_speech.
         let plain = FakeHost::new();
         assert_eq!(handle(&plain, &req("GET", &format!("{BASE}/api/speech/jobs"), "")).status(), 503);
@@ -841,6 +1175,91 @@ mod tests {
         let opus = host.recording("bare.opus", b"OggS");
         assert_eq!(handle(&host, &req("DELETE", &format!("{BASE}/api/recording?id=bare.opus"), "")).status(), 200);
         assert!(!opus.exists());
+    }
+
+    /// A real 3 s Ogg Opus file of silence.
+    fn opus_bytes() -> Vec<u8> {
+        let mut w = crate::encode::opus_ogg::OggOpusWriter::new(Vec::new(), 2, 32_000, &[]).unwrap();
+        for _ in 0..150 {
+            w.write_frame(&[0.0; crate::audio::FRAME * 2]).unwrap();
+        }
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn trim_route_cuts_audio_sidecar_and_transcript() {
+        let host = FakeHost::new();
+        let opus = host.recording("2026/12/t.opus", &opus_bytes());
+        let mut meta: serde_json::Value = json!({
+            "id": "t", "file": "t.opus", "start": "2026-12-16T10:00:00+00:00", "end": "2026-12-16T10:00:03+00:00",
+            "duration_secs": 3.0, "trigger": "manual", "apps": [], "devices": {"mic": null, "system": null},
+            "channels": {}, "pauses": [], "markers": [], "status": "complete"
+        });
+        std::fs::write(opus.with_extension("json"), meta.to_string()).unwrap();
+        std::fs::write(opus.with_extension("md"), "# T\n\n- **Duration:** 0:03\n\n**[00:00:02] Me:** hi\n").unwrap();
+        let before = std::fs::metadata(&opus).unwrap().len();
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/trim"), r#"{"id":"2026/12/t.opus","start":0.5,"end":2.5}"#));
+        assert_eq!(r.status(), 200, "{}", String::from_utf8_lossy(r.body()));
+        assert!((json(&r)["duration_secs"].as_f64().unwrap() - 2.0).abs() < 0.001);
+        assert!(std::fs::metadata(&opus).unwrap().len() < before);
+        meta = serde_json::from_slice(&std::fs::read(opus.with_extension("json")).unwrap()).unwrap();
+        assert!((meta["duration_secs"].as_f64().unwrap() - 2.0).abs() < 0.001);
+        let md = std::fs::read_to_string(opus.with_extension("md")).unwrap();
+        assert!(md.contains("**[00:00:01] Me:** hi") && md.contains("- **Duration:** 0:02"), "{md}");
+    }
+
+    #[test]
+    fn trim_route_for_one_speaker_keeps_the_length() {
+        let host = FakeHost::new();
+        let opus = host.recording("t.opus", &opus_bytes());
+        std::fs::write(opus.with_extension("md"), "**[00:00:02] Me:** hi\n\n**[00:00:02] Others:** yo\n").unwrap();
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/trim"), r#"{"id":"t.opus","start":0,"end":1,"speaker":"me"}"#));
+        assert_eq!(r.status(), 200, "{}", String::from_utf8_lossy(r.body()));
+        assert!((json(&r)["duration_secs"].as_f64().unwrap() - 3.0).abs() < 0.001);
+        let md = std::fs::read_to_string(opus.with_extension("md")).unwrap();
+        assert!(!md.contains("hi") && md.contains("yo"), "{md}");
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/trim"), r#"{"id":"t.opus","start":0,"end":1,"speaker":"bob"}"#));
+        assert_eq!(r.status(), 400);
+    }
+
+    #[test]
+    fn peaks_route_serves_both_channels() {
+        let host = FakeHost::new();
+        host.recording("p.opus", &opus_bytes());
+        let r = handle(&host, &req("GET", &format!("{BASE}/api/peaks?id=p.opus&n=12"), ""));
+        assert_eq!(r.status(), 200, "{}", String::from_utf8_lossy(r.body()));
+        let v = json(&r);
+        assert!((v["secs"].as_f64().unwrap() - 3.0).abs() < 0.001);
+        let ch = v["channels"].as_array().unwrap();
+        assert_eq!(ch.len(), 2);
+        assert_eq!(ch[0].as_array().unwrap().len(), 12);
+        // Default and clamped bucket counts.
+        let r = handle(&host, &req("GET", &format!("{BASE}/api/peaks?id=p.opus&n=999999"), ""));
+        assert_eq!(json(&r)["channels"][0].as_array().unwrap().len(), MAX_PEAKS);
+        assert_eq!(handle(&host, &req("GET", &format!("{BASE}/api/peaks?id=nope.opus"), "")).status(), 404);
+        host.recording("junk.opus", b"OggS");
+        assert_eq!(handle(&host, &req("GET", &format!("{BASE}/api/peaks?id=junk.opus"), "")).status(), 400);
+    }
+
+    #[test]
+    fn trim_route_rejects_bad_range() {
+        let host = FakeHost::new();
+        let opus = host.recording("t.opus", &opus_bytes());
+        let before = std::fs::read(&opus).unwrap();
+        for body in [r#"{"id":"t.opus","start":2,"end":1}"#, r#"{"id":"t.opus","start":0,"end":0.5}"#, r#"{"id":"t.opus","start":2.5,"end":9}"#, "{nope"] {
+            let r = handle(&host, &req("POST", &format!("{BASE}/api/trim"), body));
+            assert_eq!(r.status(), 400, "{body}");
+            assert!(json(&r)["error"].as_str().unwrap().len() > 0);
+        }
+        assert_eq!(std::fs::read(&opus).unwrap(), before, "a rejected trim leaves the file");
+    }
+
+    #[test]
+    fn trim_route_unknown_id_is_404_and_post_only() {
+        let host = FakeHost::new();
+        let r = handle(&host, &req("POST", &format!("{BASE}/api/trim"), r#"{"id":"nope.opus","start":0,"end":2}"#));
+        assert_eq!(r.status(), 404);
+        assert_eq!(handle(&host, &req("GET", &format!("{BASE}/api/trim"), "")).status(), 405);
     }
 
     #[test]

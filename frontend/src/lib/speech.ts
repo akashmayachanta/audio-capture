@@ -1,4 +1,4 @@
-/** Speech API choices for Settings (`config.rs` `SpeechApi`). */
+/** Model and language choices for speech services (`connections.rs` `Connection`). */
 
 /** Suggested model names (the self-hosted speech service's `GET /v1/models`); any other name can be typed. */
 export const SPEECH_MODELS = [

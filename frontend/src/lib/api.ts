@@ -3,13 +3,30 @@
 
 import type { Job, LocalRecording } from './recordings'
 import type { Launch } from './service'
+import type { Peaks } from './waveform'
 
 export type CaptureMode = 'both' | 'mic' | 'system'
 
-/** backend/recorder/src/config.rs `SpeechApi`: an OpenAI-compatible speech-to-text API. */
-export type SpeechApi = { base_url: string; api_key: string; model: string; /** e.g. `en`; empty = the server detects it */ language: string }
+/**
+ * backend/recorder/src/connections.rs `Connection`: a speech service from the Services tab.
+ * `kind`: http (OpenAI-compatible) | ws (WebSocket) | claude | llm (chat, summaries only); another value = made by a newer AudCap,
+ * whose extra fields ride along untouched.
+ */
+export type Connection = {
+  id: string
+  name: string
+  kind: string
+  base_url: string
+  api_key: string
+  model: string
+  /** e.g. `en`; empty = the server detects it */
+  language: string
+  /** claude only: the Claude Code folder; empty = the default sign-in */
+  config_dir: string
+  [extra: string]: unknown
+}
 export type PasteMode = 'live' | 'end'
-export type DictationEngine = 'local' | 'api'
+export type DictationSource = 'mic' | 'system'
 export type MicReady = 'off' | 'recent' | 'always'
 
 /** backend/recorder/src/config.rs `Config`. */
@@ -23,12 +40,17 @@ export type Config = {
   trigger_apps: string[]
   release_grace_secs: number
   min_duration_secs: number
-  hotkeys: { start_stop: string; pause: string; split: string; marker: string }
+  hotkeys: { start_stop: string; pause: string; split: string; marker: string; dictation: string }
   start_with_windows: boolean
   transcriber_dir: string
   /** Loopback port of the recordings API for other local apps; 0 = off. Not edited in Settings. */
   web_port: number
-  speech_api: SpeechApi
+  /** Speech services; Dictation and Transcription pick one by id (or `local`). */
+  connections: Connection[]
+  /** What Transcribe on the Recordings page uses: `local` or an http connection id. */
+  transcription: { service: string }
+  /** What Summarize uses: an llm connection id; empty = none. */
+  summary: { service: string }
   dictation: {
     enabled: boolean
     hold_key: string
@@ -37,16 +59,18 @@ export type Config = {
     max_secs: number
     /** live = hands-free pastes each phrase as it is transcribed; end = everything when the dictation ends. */
     paste_mode: PasteMode
-    /** local = the transcriber, phrase by phrase; api = `speech_api` (phrase by phrase when `api_phrases`). */
-    engine: DictationEngine
+    /** `local` (the transcriber on this PC) or a connection id. */
+    service: string
     /** Speech must be this many dB above the room's noise floor (3–30). */
     noise_margin_db: number
-    /** With the speech API: send each phrase while you keep talking (off = the whole clip at the end). */
+    /** With an http service: send each phrase while you keep talking (off = the whole clip at the end). */
     api_phrases: boolean
     /** Keep the mic open between dictations so their first words are not lost. */
     mic_ready: MicReady
     /** A pause only ends a phrase once it is this long (0–14 s; 0 = every pause). */
     min_phrase_secs: number
+    /** mic = your microphone; system = what the speakers play. */
+    source: DictationSource
   }
 }
 
@@ -118,17 +142,40 @@ export const local = {
   },
   /** Deletes the transcript `.md`; the recording stays. */
   deleteTranscript: (id: string) => call<object>(`/api/transcript?id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  /** Deletes the recording with its sidecar and transcript. */
+  /** The summary Markdown, or null when none was made. */
+  async summary(id: string): Promise<string | null> {
+    const r = await fetch(`/api/summary?id=${encodeURIComponent(id)}`)
+    if (r.status === 404) return null
+    if (!r.ok) throw new ApiError(`HTTP ${r.status}`, r.status)
+    return r.text()
+  },
+  /** Sends the transcript to the LLM picked for summaries; answers when the summary is written. */
+  summarize: async (id: string, details: { subject: string; attendees: string; absent: string }) =>
+    (await call<{ markdown: string }>('/api/summary', send('POST', { id, ...details }))).markdown,
+  /**
+   * Keeps `[start, end)` seconds of the recording (and its transcript); the rest is deleted.
+   * With `speaker`, only that speaker's audio outside the range is silenced; the length stays.
+   */
+  trim: (id: string, start: number, end: number, speaker?: 'me' | 'others') =>
+    call<{ duration_secs: number }>('/api/trim', send('POST', speaker ? { id, start, end, speaker } : { id, start, end })),
+  /** The per-channel waveform: `n` peaks each; `version` as in `audioUrl`, so a trimmed file is read again. */
+  peaks: (id: string, n: number, version = 0) =>
+    call<Peaks>(`/api/peaks?id=${encodeURIComponent(id)}&n=${n}${version ? `&v=${version}` : ''}`),
+  /** Deletes the recording with its sidecar, transcript and summary. */
   deleteRecording: (id: string) => call<object>(`/api/recording?id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
   openFolder: (id?: string) => call<object>('/api/open-folder', send('POST', { id: id ?? null })),
   pickFolder: () => call<{ path: string | null }>('/api/pick-folder', send('POST', {})),
   /** Starts `uv run python -m app` in the transcriber folder (hidden; it outlives the window). */
   startTranscriber: () => call<{ dir: string }>('/api/transcriber/start', send('POST', {})),
   transcriberLaunch: () => call<Launch>('/api/transcriber'),
-  /** Tries the values as given (saved or not) with a second of silence. */
-  speechTest: (api: SpeechApi) => call<{ ok: boolean; message: string; latency_ms: number }>('/api/speech/test', send('POST', api)),
-  /** Speech-API jobs (they run in the tray, which this window asks). */
-  speechJobs: () => call<{ jobs: Job[]; configured: boolean; model: string }>('/api/speech/jobs'),
+  /** Tries a service as given (saved or not); `text` is the line to show. */
+  speechTest: (c: Connection) => call<{ ok: boolean; message: string; latency_ms: number; text: string }>('/api/speech/test', send('POST', c)),
+  /**
+   * Speech-API jobs (they run in the tray, which this window asks). `uses`/`name`/`problem`:
+   * what Transcribe does, from Settings → Transcription.
+   */
+  speechJobs: () =>
+    call<{ jobs: Job[]; configured: boolean; model: string; uses: 'local' | 'api'; name: string; problem: string }>('/api/speech/jobs'),
   speechTranscribe: (id: string) => call<Job>('/api/speech/transcribe', send('POST', { id })),
   speechCancel: (jobId: number) => call<{ cancelled: boolean }>('/api/speech/cancel', send('POST', { job_id: jobId })),
   /** Waits up to 5 s for a key press; null when none came (or Esc was pressed). */
@@ -139,7 +186,8 @@ export const local = {
   detectKey: () => call<{ key: { id: string; name: string } | null }>('/api/detect-key', send('POST', {})),
 }
 
-export const audioUrl = (id: string) => `/api/audio?id=${encodeURIComponent(id)}`
+/** `version` changes the URL after the file was rewritten (a trim), so the player reloads it. */
+export const audioUrl = (id: string, version = 0) => `/api/audio?id=${encodeURIComponent(id)}${version ? `&v=${version}` : ''}`
 
 export const TRANSCRIBER = 'http://127.0.0.1:8765'
 

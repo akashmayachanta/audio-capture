@@ -59,6 +59,43 @@ impl Transcript {
     }
 }
 
+/// One streaming speech-to-text protocol (Claude's, the office speech server's):
+/// the worker in `dictation` handles the pacing, the protocol only the messages.
+pub trait StreamProto: Send {
+    /// "Claude" / "the speech server": used in the dropped-connection toasts.
+    fn name(&self) -> &'static str;
+    /// Sent first, before any audio.
+    fn hello(&self) -> String;
+    /// Sent every `keepalive` while streaming; None = never.
+    fn keepalive(&self) -> Option<String>;
+    /// Sent when the frames end.
+    fn close(&self) -> String;
+    fn message(&mut self, text: &str) -> Option<Event>;
+    /// Text not yet ended by the server, once.
+    fn finish(&mut self) -> Option<String>;
+}
+
+impl StreamProto for Transcript {
+    fn name(&self) -> &'static str {
+        "Claude"
+    }
+    fn hello(&self) -> String {
+        r#"{"type":"KeepAlive"}"#.into()
+    }
+    fn keepalive(&self) -> Option<String> {
+        Some(r#"{"type":"KeepAlive"}"#.into())
+    }
+    fn close(&self) -> String {
+        r#"{"type":"CloseStream"}"#.into()
+    }
+    fn message(&mut self, text: &str) -> Option<Event> {
+        Transcript::message(self, text)
+    }
+    fn finish(&mut self) -> Option<String> {
+        Transcript::finish(self)
+    }
+}
+
 /// What a failed connection means for the user (`status` 0 = no HTTP answer).
 pub fn diagnose(status: u16, dir: &Path) -> String {
     match status {
@@ -141,7 +178,6 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Opens the socket with `token`. Err = (HTTP status, 0 when there was none; detail for the log).
 /// The token is only put in the `Authorization` header, never in an error.
 pub fn connect(token: &str) -> Result<Box<dyn SttSocket>, (u16, String)> {
-    use std::net::{TcpStream, ToSocketAddrs};
     use tungstenite::client::IntoClientRequest;
     use tungstenite::http::HeaderValue;
 
@@ -152,8 +188,15 @@ pub fn connect(token: &str) -> Result<Box<dyn SttSocket>, (u16, String)> {
     headers.insert("Authorization", auth);
     headers.insert("x-app", HeaderValue::from_static("cli"));
     headers.insert("User-Agent", HeaderValue::from_static(USER_AGENT));
+    handshake(request, "api.anthropic.com:443", true)
+}
 
-    let addrs = "api.anthropic.com:443".to_socket_addrs().map_err(|e| (0, format!("dns: {e}")))?;
+/// TCP connect to `host_port`, TLS when `tls`, the WebSocket handshake with `request`.
+/// Err = (HTTP status, 0 when there was none; detail for the log). Reads then time out after 20 ms.
+pub(crate) fn handshake(request: tungstenite::handshake::client::Request, host_port: &str, tls: bool) -> Result<Box<dyn SttSocket>, (u16, String)> {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let addrs = host_port.to_socket_addrs().map_err(|e| (0, format!("dns: {e}")))?;
     let mut last = String::from("no address");
     let mut tcp = None;
     for a in addrs {
@@ -170,13 +213,17 @@ pub fn connect(token: &str) -> Result<Box<dyn SttSocket>, (u16, String)> {
     tcp.set_read_timeout(Some(CONNECT_TIMEOUT)).map_err(|e| (0, e.to_string()))?;
     tcp.set_write_timeout(Some(CONNECT_TIMEOUT)).map_err(|e| (0, e.to_string()))?;
 
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| (0, e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = tungstenite::Connector::Rustls(std::sync::Arc::new(tls));
+    let connector = if tls {
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| (0, e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tungstenite::Connector::Rustls(std::sync::Arc::new(config))
+    } else {
+        tungstenite::Connector::Plain
+    };
     let (ws, _) = tungstenite::client_tls_with_config(request, tcp, None, Some(connector)).map_err(|e| match e {
         tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)) => (resp.status().as_u16(), format!("HTTP {}", resp.status())),
         tungstenite::HandshakeError::Failure(e) => (0, e.to_string()),

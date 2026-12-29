@@ -9,11 +9,28 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
 use windows::core::HSTRING;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
+
+/// The window stays hidden until the page has drawn, at most this long.
+const SHOW_AT_LATEST: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Sent to the event loop when the window may be shown.
+#[derive(Debug)]
+struct Show;
+
+/// The WebView's colour before the page paints: `--bg` in `frontend/src/app.css`.
+fn background(dark: bool) -> (u8, u8, u8, u8) {
+    if dark { (0x11, 0x13, 0x17, 0xff) } else { (0xf4, 0xf5, 0xf7, 0xff) }
+}
+
+/// The page posts `ready` (`frontend/src/main.ts`) once it has drawn its first frame.
+fn is_ready_message(body: &str) -> bool {
+    body == "ready"
+}
 
 use crate::audio::device::{self, DeviceInfo};
 use crate::web_api::{self, Host};
@@ -134,11 +151,20 @@ pub fn run(config_path: PathBuf, page: Page) -> Result<()> {
 }
 
 fn open(config_path: PathBuf, page: Page) -> Result<()> {
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<Show>::with_user_event().build();
+    let bg = background(crate::dictation::overlay::system_uses_dark_theme());
     let window = WindowBuilder::new()
+        // The first frames after showing are the window's own (WebView2 has not
+        // presented yet): the page colour, not white.
+        .with_background_color(bg)
         .with_title("AudCap")
         .with_inner_size(LogicalSize::new(1100.0, 720.0))
         .with_min_inner_size(LogicalSize::new(760.0, 520.0))
+        // Opens maximised; the size above is what Restore goes back to. Hidden
+        // until the page has drawn: shown at once, it would be blank (white)
+        // while WebView2 starts.
+        .with_maximized(true)
+        .with_visible(false)
         .with_window_icon(tao::window::Icon::from_rgba(crate::icon::render(32, [220, 40, 40]), 32, 32).ok())
         .build(&event_loop)
         .context("create window")?;
@@ -149,9 +175,24 @@ fn open(config_path: PathBuf, page: Page) -> Result<()> {
         Page::Recordings => "#/recordings",
         Page::Settings => "#/settings",
     };
+    let loaded = event_loop.create_proxy();
+    let fallback = event_loop.create_proxy();
+    // If the load event never comes, show the window anyway.
+    std::thread::spawn(move || {
+        std::thread::sleep(SHOW_AT_LATEST);
+        let _ = fallback.send_event(Show);
+    });
     let mut context = WebContext::new(Some(webview_data_dir()));
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(format!("{APP_ORIGIN}{fragment}"))
+        // Page "loaded" comes before its first paint (a white window); wait for the
+        // page to say it has drawn.
+        .with_ipc_handler(move |request| {
+            if is_ready_message(request.body()) {
+                let _ = loaded.send_event(Show);
+            }
+        })
+        .with_background_color(bg)
         .with_devtools(cfg!(debug_assertions))
         // A dropped file or a followed link must not replace the app.
         .with_drag_drop_handler(|_| true)
@@ -165,11 +206,18 @@ fn open(config_path: PathBuf, page: Page) -> Result<()> {
         .build(&window)
         .context("create WebView2")?;
 
+    let mut shown = false;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _keep_alive = (&webview, &context);
-        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
-            *control_flow = ControlFlow::Exit;
+        match event {
+            Event::UserEvent(Show) if !shown => {
+                shown = true;
+                window.set_visible(true);
+                window.set_focus();
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *control_flow = ControlFlow::Exit,
+            _ => {}
         }
     })
 }
@@ -177,6 +225,20 @@ fn open(config_path: PathBuf, page: Page) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_webview_background_is_the_page_background() {
+        // `--bg` in frontend/src/app.css, so no white shows before the page paints.
+        assert_eq!(background(false), (0xf4, 0xf5, 0xf7, 0xff));
+        assert_eq!(background(true), (0x11, 0x13, 0x17, 0xff));
+    }
+
+    #[test]
+    fn only_the_page_saying_ready_shows_the_window() {
+        assert!(is_ready_message("ready"));
+        assert!(!is_ready_message(""));
+        assert!(!is_ready_message("ready now"));
+    }
 
     #[test]
     fn only_the_app_origin_may_load_in_the_window() {

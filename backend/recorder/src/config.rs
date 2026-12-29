@@ -16,6 +16,8 @@ pub struct Hotkeys {
     pub pause: String,
     pub split: String,
     pub marker: String,
+    /// Starts/stops a hands-free dictation.
+    pub dictation: String,
 }
 
 /// When a dictation's text is put into the focused field.
@@ -42,6 +44,30 @@ pub enum DictationEngine {
     Api,
     /// Claude Code's speech-to-text with the `[claude]` sign-in, streamed live.
     Claude,
+    /// The office speech service's WebSocket, streamed live.
+    Ws,
+}
+
+/// Which audio dictation listens to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DictationSource {
+    /// The microphone.
+    #[default]
+    Mic,
+    /// What the speakers play (system audio).
+    System,
+}
+
+/// Which server the API and WebSocket engines talk to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DictationServer {
+    /// The shared `[speech_api]` endpoint.
+    #[default]
+    Same,
+    /// `Dictation::server_url` with `Dictation::api_key`.
+    Custom,
 }
 
 /// Whether the dictation mic is kept open between dictations. Opening it on the
@@ -73,6 +99,10 @@ pub struct Dictation {
     /// Listening stops by itself after this long.
     pub max_secs: u64,
     pub paste_mode: PasteMode,
+    /// `"local"` (the transcriber on this PC) or a `[[connections]]` id.
+    pub service: String,
+    /// Legacy: read by `config_migrate` only, never written.
+    #[serde(skip_serializing)]
     pub engine: DictationEngine,
     /// Speech must be this many dB above the room's noise floor (3–30).
     pub noise_margin_db: u32,
@@ -85,11 +115,21 @@ pub struct Dictation {
     /// cuts). Longer phrases keep sentences whole for the transcriber (numbers
     /// read digit by digit, names); shorter ones finish sooner after you stop.
     pub min_phrase_secs: u32,
+    pub source: DictationSource,
+    /// Legacy (with `server_url`, `api_key`, `model`): read by `config_migrate` only, never written.
+    #[serde(skip_serializing)]
+    pub server: DictationServer,
+    #[serde(skip_serializing)]
+    pub server_url: String,
+    #[serde(skip_serializing)]
+    pub api_key: String,
+    #[serde(skip_serializing)]
+    pub model: String,
 }
 
 impl Default for Dictation {
     fn default() -> Self {
-        Self { enabled: true, hold_key: "RightAlt".into(), toggle_key: "RightAlt".into(), keep_audio: true, max_secs: 300, paste_mode: PasteMode::Live, engine: DictationEngine::Local, noise_margin_db: 10, api_phrases: true, mic_ready: MicReady::Off, min_phrase_secs: 0 }
+        Self { enabled: true, hold_key: "RightAlt".into(), toggle_key: "RightAlt".into(), keep_audio: true, max_secs: 300, paste_mode: PasteMode::Live, service: crate::connections::LOCAL.into(), engine: DictationEngine::Local, noise_margin_db: 10, api_phrases: true, mic_ready: MicReady::Off, min_phrase_secs: 0, source: DictationSource::Mic, server: DictationServer::Same, server_url: String::new(), api_key: String::new(), model: String::new() }
     }
 }
 
@@ -176,8 +216,38 @@ pub struct Config {
     /// (`web_api::server`, `http://127.0.0.1:<port>/api/`); 0 = off. Read at tray start.
     pub web_port: u16,
     pub dictation: Dictation,
+    /// Speech services set up on the Services tab; Dictation and Transcription pick one by id.
+    pub connections: Vec<crate::connections::Connection>,
+    pub transcription: Transcription,
+    pub summary: Summary,
+    /// Legacy: read by `config_migrate` only, never written.
+    #[serde(skip_serializing)]
     pub speech_api: SpeechApi,
+    /// Legacy: read by `config_migrate` only, never written.
+    #[serde(skip_serializing)]
     pub claude: ClaudeVoice,
+}
+
+/// What Transcribe on the Recordings page uses.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transcription {
+    /// `"local"` (the transcriber on this PC) or an http `[[connections]]` id.
+    pub service: String,
+}
+
+impl Default for Transcription {
+    fn default() -> Self {
+        Self { service: crate::connections::LOCAL.into() }
+    }
+}
+
+/// What Summarize on the Recordings page uses. The prompt is a file in `output_dir` (see `summary`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Summary {
+    /// An `llm` `[[connections]]` id; empty = none.
+    pub service: String,
 }
 
 /// Apps the detector knows by name; also the default allow-list.
@@ -190,6 +260,7 @@ impl Default for Hotkeys {
             pause: "ctrl+alt+P".into(),
             split: "ctrl+alt+S".into(),
             marker: "ctrl+alt+M".into(),
+            dictation: "ctrl+alt+D".into(),
         }
     }
 }
@@ -214,6 +285,9 @@ impl Default for Config {
             transcriber_dir: PathBuf::new(),
             web_port: 8766,
             dictation: Dictation::default(),
+            connections: Vec::new(),
+            transcription: Transcription::default(),
+            summary: Summary::default(),
             speech_api: SpeechApi::default(),
             claude: ClaudeVoice::default(),
         }
@@ -222,7 +296,15 @@ impl Default for Config {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        Ok(toml::from_str::<Self>(text)?.sanitized())
+        let mut c = toml::from_str::<Self>(text)?;
+        // Old files have no services yet. (An old `[transcription]` table held `device`, not `service`.)
+        let table: toml::Table = toml::from_str(text)?;
+        let new_format = table.contains_key("connections")
+            || table.get("transcription").and_then(|t| t.as_table()).is_some_and(|t| t.contains_key("service"));
+        if !new_format {
+            crate::config_migrate::migrate(&mut c);
+        }
+        Ok(c.sanitized())
     }
 
     pub fn to_toml(&self) -> String {
@@ -263,8 +345,19 @@ impl Config {
         self.dictation.max_secs = self.dictation.max_secs.clamp(5, 600);
         self.dictation.noise_margin_db = self.dictation.noise_margin_db.clamp(3, 30);
         self.dictation.min_phrase_secs = self.dictation.min_phrase_secs.min(14);
+        self.dictation.server_url = self.dictation.server_url.trim().trim_end_matches('/').to_string();
+        self.dictation.api_key = self.dictation.api_key.trim().to_string();
+        self.dictation.model = self.dictation.model.trim().to_string();
         self.speech_api = self.speech_api.sanitized();
         self.claude = self.claude.sanitized();
+        self.connections = std::mem::take(&mut self.connections).into_iter().map(|c| c.sanitized()).collect();
+        for service in [&mut self.dictation.service, &mut self.transcription.service] {
+            *service = service.trim().to_string();
+            if service.is_empty() {
+                *service = crate::connections::LOCAL.into();
+            }
+        }
+        self.summary.service = self.summary.service.trim().to_string();
         if self.output_dir.as_os_str().to_string_lossy().trim().is_empty() {
             self.output_dir = Config::default().output_dir;
         }
@@ -318,6 +411,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dictation_shortcut_defaults_to_ctrl_alt_d_and_old_configs_get_it() {
+        assert_eq!(Config::default().hotkeys.dictation, "ctrl+alt+D");
+        assert_eq!(Config::parse("[hotkeys]\npause = \"F9\"\n").unwrap().hotkeys.dictation, "ctrl+alt+D");
+    }
+
+    #[test]
+    fn dictation_source_round_trips() {
+        let c = Config::parse("[transcription]\nservice = \"local\"\n[dictation]\nsource = \"system\"\nservice = \" w \"\n").unwrap();
+        assert_eq!(c.dictation.source, DictationSource::System);
+        assert_eq!(c.dictation.service, "w");
+        assert_eq!(Config::parse(&c.to_toml()).unwrap().dictation, c.dictation);
+        assert_eq!(Config::default().dictation.source, DictationSource::Mic);
+    }
+
+    #[test]
     fn defaults_match_the_plan() {
         let c = Config::default();
         assert_eq!(c.capture_mode, CaptureMode::Both);
@@ -337,11 +445,31 @@ mod tests {
     }
 
     #[test]
-    fn speech_api_defaults_to_large_v3_in_english_but_stays_off() {
-        let s = Config::default().speech_api;
-        assert_eq!(s.model, "faster-whisper-large-v3");
-        assert_eq!(s.language, "en");
-        assert!(!s.configured(), "off until a base URL is filled in");
+    fn defaults_use_this_pc_and_have_no_services() {
+        let c = Config::default();
+        assert!(c.connections.is_empty());
+        assert_eq!((c.dictation.service.as_str(), c.transcription.service.as_str()), (crate::connections::LOCAL, crate::connections::LOCAL));
+        let t = c.to_toml();
+        assert!(t.contains("[transcription]"), "{t}");
+        assert_eq!(Config::parse(&t).unwrap(), c);
+    }
+
+    #[test]
+    fn summaries_have_no_service_until_one_is_picked() {
+        assert_eq!(Config::parse("").unwrap().summary.service, "");
+        let c = Config::parse("[transcription]\nservice = \"local\"\n[summary]\nservice = \" llm \"\n").unwrap();
+        assert_eq!(c.summary.service, "llm");
+        assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
+    }
+
+    #[test]
+    fn unknown_kind_survives_json_and_toml() {
+        let c = Config::parse("[transcription]\nservice = \"local\"\n[[connections]]\nid = \"dg\"\nname = \"Deepgram\"\nkind = \"deepgram\"\nregion = \"eu\"\n").unwrap();
+        let json: Config = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        let back = Config::parse(&json.sanitized().to_toml()).unwrap();
+        assert_eq!(back.connections[0].kind, "deepgram");
+        assert_eq!(back.connections[0].extra["region"], "eu");
+        assert_eq!(back.connections, c.connections);
     }
 
     #[test]
@@ -354,9 +482,8 @@ mod tests {
 
     #[test]
     fn an_old_speech_api_section_keeps_its_model_and_gets_english() {
-        let c: Config = toml::from_str("[speech_api]\nbase_url = \"http://h/v1\"\nmodel = \"whisper-1\"\n").unwrap();
-        assert_eq!(c.speech_api.model, "whisper-1");
-        assert_eq!(c.speech_api.language, "en");
+        let c = Config::parse("[speech_api]\nbase_url = \"http://h/v1\"\nmodel = \"whisper-1\"\n").unwrap();
+        assert_eq!((c.connections[0].model.as_str(), c.connections[0].language.as_str()), ("whisper-1", "en"));
     }
 
     #[test]
@@ -403,39 +530,6 @@ mod tests {
         assert!(d.keep_audio);
         assert_eq!(d.max_secs, 300);
         assert_eq!(d.paste_mode, PasteMode::Live);
-    }
-
-    #[test]
-    fn dictation_engine_is_local_unless_api_is_chosen() {
-        let engine = |toml: &str| Config::parse(toml).unwrap().dictation.engine;
-        assert_eq!(engine(""), DictationEngine::Local, "configs from before the setting");
-        assert_eq!(engine("[dictation]
-engine = \"api\"
-"), DictationEngine::Api);
-        assert_eq!(engine("[dictation]
-engine = \"local\"
-"), DictationEngine::Local);
-        assert!(Config::default().to_toml().contains("engine = \"local\""));
-    }
-
-    #[test]
-    fn dictation_engine_can_be_claude() {
-        let c = Config::parse("[dictation]\nengine = \"claude\"\n").unwrap();
-        assert_eq!(c.dictation.engine, DictationEngine::Claude);
-        assert!(c.to_toml().contains("engine = \"claude\""));
-    }
-
-    #[test]
-    fn claude_dir_defaults_to_empty_and_round_trips() {
-        assert_eq!(Config::parse("").unwrap().claude.config_dir, "");
-        let c = Config::parse("[claude]\nconfig_dir = 'C:\\Users\\me\\.claude-x'\n").unwrap();
-        assert_eq!(Config::parse(&c.to_toml()).unwrap().claude.config_dir, r"C:\Users\me\.claude-x");
-    }
-
-    #[test]
-    fn claude_dir_is_trimmed_and_unquoted() {
-        let c = Config::parse("[claude]\nconfig_dir = '  \"C:\\Users\\me\\.claude-x\\\" '\n").unwrap();
-        assert_eq!(c.claude.config_dir, r"C:\Users\me\.claude-x");
     }
 
     #[test]

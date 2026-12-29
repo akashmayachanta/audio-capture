@@ -452,6 +452,16 @@ fn work(state: &Arc<Mutex<State>>, id: u64) {
 
 /// Transcribes one recording and writes its `.md`. `update(phase, progress)`.
 ///
+/// What a server's `/health` says it is.
+#[derive(Debug, PartialEq)]
+enum Server {
+    /// Takes the whole recording as a meeting job.
+    WhisperMax,
+    /// The office speech service: takes `extra_params`.
+    SpeechService,
+    Other,
+}
+
 /// A Whisper Max server (its `/health` says `"meetings": true`) gets the whole recording as one
 /// meeting job: it cuts the speech only at pauses, decides each chunk's language, drops the echo of
 /// laptop speakers and fills in what Whisper skipped, and gives back lines labelled Me / Others
@@ -468,28 +478,42 @@ pub fn run(root: &Path, rec_id: &str, cfg: &SpeechApi, cancel: &AtomicBool, upda
     }
     let t0 = Instant::now();
     update("Connecting to the speech API", None);
-    if meeting_server(cfg)? {
-        run_meeting(&path, &rec, cfg, t0, cancel, update)
-    } else {
-        run_pieces(&path, &rec, cfg, t0, cancel, update)
+    match probe(cfg)? {
+        Server::WhisperMax => run_meeting(&path, &rec, cfg, t0, cancel, update),
+        server => {
+            // With segment timestamps on, its Whisper can stop early and lose the end of the
+            // speech. Sent only there: other APIs may reject an unknown field.
+            let extra: &[(&str, &str)] = if server == Server::SpeechService { &[("extra_params", r#"{"without_timestamps":true}"#)] } else { &[] };
+            run_pieces(&path, &rec, cfg, extra, t0, cancel, update)
+        }
     }
 }
 
-/// `{base_url without /v1}/health`: true when it is a Whisper Max server that takes meeting jobs.
+/// Asks `{base_url without /v1}/health` which server this is.
 /// A server that can't be reached is an error (nothing is retried: click Transcribe again).
-fn meeting_server(cfg: &SpeechApi) -> Result<bool, String> {
+fn probe(cfg: &SpeechApi) -> Result<Server, String> {
     let base = cfg.base_url.trim_end_matches('/');
     let origin = base.strip_suffix("/v1").unwrap_or(base);
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(HEALTH_TIMEOUT)).http_status_as_error(false).build().into();
-    let mut resp = agent
-        .get(format!("{origin}/health"))
+    let mut req = agent.get(format!("{origin}/health"));
+    if !cfg.api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
+    }
+    let mut resp = req
         .call()
         .map_err(|e| format!("Couldn't reach the speech API at {}: {e}. Is the server running? Start it and click Transcribe again.", cfg.base_url))?;
     if resp.status().as_u16() != 200 {
-        return Ok(false);
+        return Ok(Server::Other);
     }
     let body = resp.body_mut().read_to_string().unwrap_or_default();
-    Ok(serde_json::from_str::<Value>(&body).map(|v| v["meetings"] == Value::Bool(true)).unwrap_or(false))
+    let health = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    Ok(if health["meetings"] == Value::Bool(true) {
+        Server::WhisperMax
+    } else if health["service"] == "speech-service" {
+        Server::SpeechService
+    } else {
+        Server::Other
+    })
 }
 
 fn write_md(path: &Path, md: String) -> Result<(), String> {
@@ -616,7 +640,7 @@ fn run_meeting(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, t0: Instant, c
 }
 
 /// Each channel in 10-minute pieces to `/audio/transcriptions` (any OpenAI-compatible API).
-fn run_pieces(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, t0: Instant, cancel: &AtomicBool, update: &dyn Fn(&str, Option<f64>)) -> Result<(), String> {
+fn run_pieces(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, extra: &[(&str, &str)], t0: Instant, cancel: &AtomicBool, update: &dyn Fn(&str, Option<f64>)) -> Result<(), String> {
     let speakers = if rec.speakers.is_empty() { vec!["me", "others"] } else { rec.speakers.clone() };
     let check = || if cancel.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { Ok(()) };
     let mut use_segments = true;
@@ -646,7 +670,7 @@ fn run_pieces(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, t0: Instant, ca
                     continue;
                 }
                 update(&format!("{who}: transcribing {}", clock(start + offset)), None);
-                match transcribe_wav(cfg, &extract::wav(samples, OUT_RATE), use_segments, API_TIMEOUT) {
+                match transcribe_wav_with(cfg, &extract::wav(samples, OUT_RATE), use_segments, API_TIMEOUT, extra) {
                     Ok(segs) => lines.extend(segs.into_iter().map(|s| (start + offset + s.start, who.to_string(), s.text))),
                     Err(ApiError::NoSegments(_)) => {
                         use_segments = false;
@@ -797,6 +821,9 @@ mod tests {
     const NOT_WHISPER_MAX: (u16, &str) = (404, r#"{"detail":"Not Found"}"#);
     const WHISPER_MAX: (u16, &str) = (200, r#"{"ok":true,"meetings":true}"#);
 
+    /// `/health` of the office speech service, which takes `extra_params`.
+    const SPEECH_SERVICE: (u16, &str) = (200, r#"{"status":"healthy","service":"speech-service"}"#);
+
     /// A fake API: answers each request with the next canned (status, body), and records the requests.
     fn fake_api(replies: Vec<(u16, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -814,7 +841,7 @@ mod tests {
                     req.headers().get("authorization").map(|v| v.to_str().unwrap()).unwrap_or(""),
                     String::from_utf8_lossy(req.body())
                         .lines()
-                        .filter(|l| l.contains("json") || l.contains("audcap_session") || l.contains("language") || matches!(*l, "stereo" | "me" | "others" | "en"))
+                        .filter(|l| l.contains("json") || l.contains("audcap_session") || l.contains("without_timestamps") || l.contains("language") || matches!(*l, "stereo" | "me" | "others" | "en"))
                         .collect::<Vec<_>>()
                         .join(",")
                 ));
@@ -863,6 +890,19 @@ mod tests {
         run(dir.path(), "a.opus", &api, &AtomicBool::new(false), &|_, _| {}).unwrap();
         let seen = seen.lock().unwrap();
         assert!(seen[1].contains("name=\"language\",en"), "{}", seen[1]);
+    }
+
+    #[test]
+    fn only_the_office_speech_service_is_asked_to_skip_timestamps() {
+        for (health, asked) in [(SPEECH_SERVICE, true), (NOT_WHISPER_MAX, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            recording(dir.path(), 2);
+            let (url, seen) = fake_api(vec![health, (200, r#"{"segments":[{"start":0.5,"text":"hello"}]}"#)]);
+            run(dir.path(), "a.opus", &cfg(&url), &AtomicBool::new(false), &|_, _| {}).unwrap();
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].starts_with("GET /health auth=Bearer sk-test"), "a proxy may want the key: {}", seen[0]);
+            assert_eq!(seen[1].contains(r#"{"without_timestamps":true}"#), asked, "{}", seen[1]);
+        }
     }
 
     #[test]

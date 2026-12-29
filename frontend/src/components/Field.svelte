@@ -1,16 +1,17 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
 
-  // A labelled row: label (and help) on the left, the control on the right.
-  let { label, help = '', children }: { label: string; help?: string; children: Snippet } = $props()
+  // One settings row: label (and help) on the left, the control on the right.
+  // `stack` puts a wide control (a path, a list of chips) under the label instead.
+  let { label, help = '', stack = false, children }: { label: string; help?: string; stack?: boolean; children: Snippet } = $props()
 </script>
 
-<div class="grid grid-cols-1 items-center gap-x-6 gap-y-1.5 md:grid-cols-[minmax(180px,240px)_1fr]">
-  <div>
+<div class={['flex gap-x-6 gap-y-2.5', stack ? 'flex-col' : 'flex-wrap items-center justify-between']}>
+  <div class={['min-w-0', !stack && 'flex-1 basis-[220px]']}>
     <div class="font-medium">{label}</div>
-    {#if help}<div class="text-[12.5px] text-muted">{help}</div>{/if}
+    {#if help}<div class="mt-0.5 text-[12.5px] leading-snug text-muted">{help}</div>{/if}
   </div>
-  <div class="flex min-w-0 flex-wrap items-center gap-2">
+  <div class={['flex min-w-0 flex-wrap items-center gap-2', !stack && 'justify-end']}>
     {@render children()}
   </div>
 </div>

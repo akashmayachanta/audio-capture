@@ -68,7 +68,7 @@ impl App {
         }
         sync_autostart(config.start_with_windows);
         let controller = Controller::new(config.auto_record, Duration::from_secs(config.release_grace_secs));
-        let tray = Tray::new()?;
+        let mut tray = Tray::new()?;
         tray.sync_checks(&config);
         let mut hotkeys = Hotkeys::new()?;
         hotkeys.apply(&config.hotkeys);
@@ -217,6 +217,7 @@ impl App {
             }
             MenuCommand::Split => self.feed(Input::Split),
             MenuCommand::Marker => self.feed(Input::Marker),
+            MenuCommand::Dictate => self.dictation.shortcut(),
             MenuCommand::ToggleAuto => {
                 self.config.auto_record = !self.config.auto_record;
                 self.save_config();
@@ -245,6 +246,16 @@ impl App {
                         self.notify(&e);
                     }
                 }
+            }
+            MenuCommand::DictationService(id) => {
+                self.config.dictation.service = id;
+                self.save_config();
+                self.dictation.apply_config(&self.config);
+            }
+            MenuCommand::TranscriptionService(id) => {
+                // The window and the web API read it from the file on each use.
+                self.config.transcription.service = id;
+                self.save_config();
             }
             MenuCommand::OpenFolder => {
                 let _ = std::fs::create_dir_all(&self.config.output_dir);

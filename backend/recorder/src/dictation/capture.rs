@@ -18,7 +18,7 @@ use ringbuf::{HeapCons, HeapRb};
 
 use crate::audio::capture::{CaptureStream, Source};
 use crate::audio::{FRAME, SAMPLE_RATE};
-use crate::config::Config;
+use crate::config::{Config, DictationSource};
 use crate::encode::opus_ogg::OggOpusWriter;
 use crate::recordings::DICTATION_DIR;
 use crate::session::{append_ext, rename_with_retry};
@@ -165,6 +165,15 @@ enum Feed {
     Tap(Tap),
 }
 
+/// What the dictation listens to: the mic, or the speakers' loopback, with the chosen device (None = the Windows default).
+pub(super) fn feed_source(cfg: &Config) -> (Source, Option<String>) {
+    let (source, device) = match cfg.dictation.source {
+        DictationSource::Mic => (Source::Mic, &cfg.mic_device),
+        DictationSource::System => (Source::System, &cfg.system_device),
+    };
+    (source, Some(device.clone()).filter(|s| !s.is_empty()))
+}
+
 pub struct Capture {
     feed: Option<Feed>,
     shared: Arc<Shared>,
@@ -177,7 +186,8 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Opens the configured mic (the Windows default when none is chosen) and starts recording.
+    /// Opens the dictation's input (`feed_source`: the configured mic, or the speakers' loopback;
+    /// the Windows default when no device is chosen) and starts recording.
     /// `phrases` receives each phrase as it is spoken; the channel closes when the recording ends.
     /// `frames` receives every 20 ms frame (48 kHz mono) as it is recorded.
     /// `seed`: the noise floor learned by the previous dictation (`noise_floor`).
@@ -189,8 +199,8 @@ impl Capture {
         seed: Option<f32>,
     ) -> Result<Capture> {
         let (prod, cons) = HeapRb::<f32>::new(SAMPLE_RATE as usize * 2).split();
-        let mic_id = Some(cfg.mic_device.clone()).filter(|s| !s.is_empty());
-        let stream = CaptureStream::spawn(Source::Mic, mic_id, prod);
+        let (source, device) = feed_source(cfg);
+        let stream = CaptureStream::spawn(source, device, prod);
         let segmenter = Segmenter::new(cfg.dictation.noise_margin_db as f32, seed).with_min_phrase(cfg.dictation.min_phrase_secs as f32);
         Self::with_ring(clip_path(&cfg.output_dir, now), cons, cfg.bitrate_kbps as i32 * 1000, Some(Feed::Stream(stream)), phrases, frames, segmenter)
     }
@@ -336,6 +346,18 @@ mod tests {
 
     fn at() -> DateTime<Local> {
         Local.with_ymd_and_hms(2026, 11, 16, 9, 5, 7).unwrap()
+    }
+
+    #[test]
+    fn source_picks_the_mic_or_the_speakers_loopback() {
+        let mut c = Config::default();
+        c.mic_device = "MIC".into();
+        c.system_device = "SPK".into();
+        assert_eq!(feed_source(&c), (Source::Mic, Some("MIC".into())));
+        c.dictation.source = DictationSource::System;
+        assert_eq!(feed_source(&c), (Source::System, Some("SPK".into())));
+        c.system_device.clear();
+        assert_eq!(feed_source(&c), (Source::System, None));
     }
 
     fn sine(samples: usize, amp: f32) -> Vec<f32> {

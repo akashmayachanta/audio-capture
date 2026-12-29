@@ -11,11 +11,12 @@
   let route = $state<Route>(routeOf())
 
   let theme = $state(loadTheme())
-  $effect(() => applyTheme(theme))
-  const cycleTheme = () => {
-    theme = nextTheme(theme)
+  // The header button and Settings → General both change it.
+  $effect(() => {
     saveTheme(theme)
-  }
+    return applyTheme(theme)
+  })
+  const cycleTheme = () => (theme = nextTheme(theme))
 
   const tx = createTranscriber()
   onMount(() => {
@@ -83,6 +84,6 @@
   <!-- Both pages stay mounted: unsaved settings and the player survive switching tabs. -->
   <main class="relative min-h-0">
     <div class={['absolute inset-0', route !== 'recordings' && 'hidden']}><Recordings {tx} active={route === 'recordings'} /></div>
-    <div class={['absolute inset-0', route !== 'settings' && 'hidden']}><Settings {tx} active={route === 'settings'} /></div>
+    <div class={['absolute inset-0', route !== 'settings' && 'hidden']}><Settings {tx} active={route === 'settings'} bind:theme /></div>
   </main>
 </div>

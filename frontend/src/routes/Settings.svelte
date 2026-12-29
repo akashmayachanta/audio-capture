@@ -6,18 +6,46 @@
   import Segmented from '../components/Segmented.svelte'
   import ServiceButton from '../components/ServiceButton.svelte'
   import Toggle from '../components/Toggle.svelte'
-  import { local, transcriber, type CaptureMode, type Config, type DictationEngine, type Device, type MicReady, type PasteMode } from '../lib/api'
+  import { local, transcriber, type CaptureMode, type Config, type Connection, type DictationSource, type Device, type MicReady, type PasteMode } from '../lib/api'
   import { joinTriggerApps, splitTriggerApps, type KnownApp } from '../lib/apps'
   import { rebase } from '../lib/config'
+  import { addService, choices, duplicateService, LOCAL, PRESETS, problem, summaryAfterAdd, usedBy } from '../lib/connections'
   import { keyOptions } from '../lib/keys'
   import { clampInt } from '../lib/numbers'
-  import { SPEECH_MODELS, speechLanguages } from '../lib/speech'
   import type { createTranscriber } from '../lib/transcriber.svelte'
 
   import MicTest from '../components/MicTest.svelte'
-  import { dirtyTabs, tabFromHash, TABS } from '../lib/settingsTabs'
+  import ServiceCard from '../components/ServiceCard.svelte'
+  import { dirtyTabs, tabFromHash, TABS, type Tab } from '../lib/settingsTabs'
+  import type { Theme } from '../lib/theme'
+  import type { ComponentProps } from 'svelte'
 
-  let { tx, active = true }: { tx: ReturnType<typeof createTranscriber>; active?: boolean } = $props()
+  let {
+    tx,
+    active = true,
+    theme = $bindable(),
+  }: { tx: ReturnType<typeof createTranscriber>; active?: boolean; theme: Theme } = $props()
+
+  const ICONS: Record<Tab, ComponentProps<typeof Icon>['name']> = {
+    recording: 'record',
+    autorecord: 'zap',
+    dictation: 'mic',
+    transcription: 'text',
+    services: 'cloud',
+    shortcuts: 'keyboard',
+    general: 'gear',
+  }
+  const THEMES: { value: Theme; label: string }[] = [
+    { value: 'system', label: 'Match Windows' },
+    { value: 'light', label: 'Light' },
+    { value: 'dark', label: 'Dark' },
+  ]
+  const HOTKEYS = [
+    ['start_stop', 'Start / stop recording'],
+    ['pause', 'Pause / resume'],
+    ['split', 'Split into a new file'],
+    ['marker', 'Add a marker'],
+  ] as const
 
   let saved = $state<Config | null>(null)
   let form = $state<Config | null>(null)
@@ -78,6 +106,7 @@
   })
 
   let tab = $state(tabFromHash(location.hash))
+  const page = $derived(TABS.find((x) => x.id === tab)!)
   onMount(() => {
     const onHash = () => (tab = tabFromHash(location.hash))
     window.addEventListener('hashchange', onHash)
@@ -146,25 +175,39 @@
     picking = false
   }
 
-  /** Binds the next key pressed (the window waits about 5 s) to a dictation gesture. */
-  let showKey = $state(false)
-  let speechTesting = $state(false)
-  let speechTest = $state<{ ok: boolean; text: string } | null>(null)
+  /** The service a feature uses, or null for This PC (or a deleted one). */
+  const serviceOf = (id: string) => form?.connections.find((c) => c.id === id) ?? null
+  const dictService = $derived(form ? serviceOf(form.dictation.service) : null)
+  const recService = $derived(form ? serviceOf(form.transcription.service) : null)
+  const sumService = $derived(form ? serviceOf(form.summary.service) : null)
 
-  async function testSpeech() {
-    if (!form) return
-    speechTesting = true
-    speechTest = null
+  let serviceTesting = $state(false)
+  let serviceTest = $state<{ ok: boolean; text: string } | null>(null)
+
+  async function testService(c: Connection) {
+    serviceTesting = true
+    serviceTest = null
     try {
-      const r = await local.speechTest($state.snapshot(form.speech_api))
-      speechTest = { ok: r.ok, text: r.ok ? `${r.message} (${r.latency_ms} ms)` : r.message }
+      const r = await local.speechTest($state.snapshot(c) as Connection)
+      serviceTest = { ok: r.ok, text: r.text }
     } catch (e) {
-      speechTest = { ok: false, text: (e as Error).message }
+      serviceTest = { ok: false, text: (e as Error).message }
     } finally {
-      speechTesting = false
+      serviceTesting = false
     }
   }
 
+  function addPreset(e: Event) {
+    const select = e.currentTarget as HTMLSelectElement
+    const preset = PRESETS.find((p) => p.key === select.value)
+    if (preset && form) {
+      form.connections = addService(form.connections, preset)
+      form.summary.service = summaryAfterAdd(form.summary.service, form.connections)
+    }
+    select.value = ''
+  }
+
+  /** Binds the next key pressed (the window waits about 5 s) to a dictation gesture. */
   async function detect(field: DictationKey) {
     if (detecting) return
     detecting = field
@@ -198,13 +241,13 @@
   const jobsRunning = $derived((t.state?.jobs ?? []).some((j) => j.state === 'queued' || j.state === 'running'))
 
   const DICTATION_KEYS: { field: DictationKey; label: string; help: string }[] = [
-    { field: 'hold_key', label: 'Hold to talk', help: 'Hold the key, speak, release to paste.' },
-    { field: 'toggle_key', label: 'Double-tap for hands-free', help: 'Double-tap to start, double-tap again to paste.' },
+    { field: 'hold_key', label: 'Hold to talk', help: 'Hold, speak, release to paste.' },
+    { field: 'toggle_key', label: 'Double-tap for hands-free', help: 'Double-tap to start, again to paste.' },
   ]
 
-  const DICTATION_ENGINES: { value: DictationEngine; label: string }[] = [
-    { value: 'local', label: 'Transcriber' },
-    { value: 'api', label: 'Speech API' },
+  const DICTATION_SOURCES: { value: DictationSource; label: string }[] = [
+    { value: 'mic', label: 'Microphone' },
+    { value: 'system', label: 'System audio' },
   ]
   const PASTE_MODES: { value: PasteMode; label: string }[] = [
     { value: 'live', label: 'While I speak' },
@@ -223,286 +266,372 @@
   ]
 </script>
 
-<div class="h-full overflow-y-auto">
-  <div class="mx-auto flex max-w-[860px] flex-col gap-5 px-6 pt-7 pb-28">
-    <div>
-      <h1 class="m-0 text-[21px] font-semibold tracking-tight">Settings</h1>
-      <p class="mt-1 text-muted">Changes apply to the tray right after you save.</p>
-    </div>
+{#snippet masterToggle(label: string, on: boolean, set: (v: boolean) => void)}
+  <div class="flex flex-none items-center gap-3 rounded-xl border border-line bg-panel py-2 pr-2.5 pl-4 shadow-card">
+    <span class={['text-[13px] font-medium', on ? 'text-fg' : 'text-muted']}>{on ? 'On' : 'Off'}</span>
+    <Toggle {label} hideLabel bind:checked={() => on, set} />
+  </div>
+{/snippet}
 
-    <nav class="flex gap-1 border-b border-line" aria-label="Settings sections">
+{#snippet hotkeyInput(key: keyof Config['hotkeys'], placeholder: string)}
+  <input class="input w-52 font-mono text-[13px]" {placeholder} bind:value={form!.hotkeys[key]} spellcheck="false" />
+{/snippet}
+
+<div class="grid h-full min-h-0 grid-cols-[212px_1fr] lg:grid-cols-[244px_1fr]">
+  <aside class="flex min-h-0 flex-col border-r border-line bg-panel">
+    <h1 class="m-0 px-5 pt-5 pb-3 text-[17px] font-semibold tracking-tight">Settings</h1>
+    <nav class="flex flex-col gap-0.5 overflow-y-auto px-2.5" aria-label="Settings sections">
       {#each TABS as section (section.id)}
+        {@const current = tab === section.id}
         <a
           href={`#/settings/${section.id}`}
-          aria-current={tab === section.id ? 'page' : undefined}
+          aria-current={current ? 'page' : undefined}
           class={[
-            '-mb-px flex items-center gap-1.5 border-b-2 px-3 pb-2 font-medium no-underline transition-colors',
-            tab === section.id ? 'border-accent text-fg' : 'border-transparent text-muted hover:text-fg',
+            'relative flex h-9 items-center gap-3 rounded-lg px-3 text-fg no-underline transition-colors',
+            current ? 'bg-accent-soft font-medium' : 'text-muted hover:bg-panel-2 hover:text-fg',
           ]}
-          >{section.label}{#if unsaved.has(section.id)}<span class="size-1.5 rounded-full bg-accent" title="Unsaved changes"></span>{/if}</a
         >
+          {#if current}<span class="absolute inset-y-2 left-0 w-[3px] rounded-full bg-accent"></span>{/if}
+          <span class={current ? 'text-accent' : ''}><Icon name={ICONS[section.id]} size={18} /></span>
+          <span class="flex-1 truncate">{section.label}</span>
+          {#if unsaved.has(section.id)}<span class="size-2 rounded-full bg-accent" title="Unsaved changes"></span>{/if}
+        </a>
       {/each}
     </nav>
+    <p class="mt-auto px-5 py-4 text-[12px] leading-snug text-faint">Changes apply to the tray as soon as you save.</p>
+  </aside>
 
-    {#if loadError}
-      <div class="hint"><Icon name="alert" size={16} /> Could not read settings: {loadError}</div>
-    {/if}
-    {#if form && tab === 'recording'}
-      <Card title="Capture" description="Your microphone is recorded as “Me”, what your speakers play as “Others”.">
-        <Field label="Record">
-          <Segmented label="Record" bind:value={form.capture_mode} options={MODES} />
-        </Field>
-        <Field label="Microphone">
-          <select class="input w-full max-w-[420px]" bind:value={form.mic_device} disabled={form.capture_mode === 'system'}>
-            <option value="">Windows default</option>
-            {#each mics as d (d.id)}<option value={d.id}>{d.name}</option>{/each}
-            {#if missing(form.mic_device, mics)}<option value={form.mic_device}>(device not connected)</option>{/if}
-          </select>
-        </Field>
-        <Field label="Speakers" help="The device your meeting app plays to.">
-          <select class="input w-full max-w-[420px]" bind:value={form.system_device} disabled={form.capture_mode === 'mic'}>
-            <option value="">Windows default</option>
-            {#each speakers as d (d.id)}<option value={d.id}>{d.name}</option>{/each}
-            {#if missing(form.system_device, speakers)}<option value={form.system_device}>(device not connected)</option>{/if}
-          </select>
-        </Field>
-      </Card>
+  <div class="flex min-h-0 min-w-0 flex-col">
+    <div class="min-h-0 flex-1 overflow-y-auto">
+      <div class="flex max-w-[880px] flex-col gap-7 px-6 pt-8 pb-12 lg:px-12">
+        <header class="flex items-start justify-between gap-6">
+          <div class="min-w-0">
+            <h2 class="m-0 text-[26px] font-semibold tracking-tight">{page.label}</h2>
+            <p class="mt-1 text-muted">{page.description}</p>
+          </div>
+          {#if form && tab === 'autorecord'}
+            {@render masterToggle('Auto-record', form.auto_record, (v) => (form!.auto_record = v))}
+          {:else if form && tab === 'dictation'}
+            {@render masterToggle('Dictation', form.dictation.enabled, (v) => (form!.dictation.enabled = v))}
+          {:else if form && tab === 'services'}
+            <select class="input w-56 flex-none" aria-label="Add service" onchange={addPreset}>
+              <option value="">+ Add service…</option>
+              {#each PRESETS as p (p.key)}<option value={p.key}>{p.label}</option>{/each}
+            </select>
+          {/if}
+        </header>
 
-      <Card title="Storage">
-        <Field label="Recordings folder">
-          <input class="input min-w-[260px] flex-1" bind:value={form.output_dir} spellcheck="false" />
-          <button class="btn" onclick={browse} disabled={picking}><Icon name="folder" size={16} /> Browse…</button>
-        </Field>
-        <Field label="Quality" help="Bitrate per channel. 24 kbps is plenty for speech.">
-          <input class="input w-24" type="number" min="6" max="128" bind:value={form.bitrate_kbps} />
-          <span class="text-muted">kbps</span>
-        </Field>
-      </Card>
+        {#if loadError}
+          <div class="hint"><Icon name="alert" size={16} /> Could not read settings: {loadError}</div>
+        {/if}
 
-      <Card title="Auto-record" description="Start recording when a meeting app starts using the microphone.">
-        {#snippet aside()}
-          <Toggle label="Auto-record" hideLabel bind:checked={form!.auto_record} />
-        {/snippet}
-        <div class={['flex flex-col gap-4 transition-opacity', !form.auto_record && 'pointer-events-none opacity-50']}>
-          <Field label="Apps">
-            {#each known as k (k.name)}
-              <button
-                type="button"
-                class={[
-                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[13px] transition-colors',
-                  k.on ? 'border-accent bg-accent-soft text-fg' : 'border-line-strong text-muted hover:border-faint hover:text-fg',
-                ]}
-                aria-pressed={k.on}
-                onclick={() => (k.on = !k.on)}
-              >
-                {#if k.on}<Icon name="check" size={14} />{/if}{k.name}
-              </button>
-            {/each}
-          </Field>
-          <Field label="Other apps" help="Exe names, comma-separated.">
-            <input class="input w-full max-w-[420px]" placeholder="Discord, Signal" bind:value={custom} spellcheck="false" />
-          </Field>
-          <Field label="Stop after" help="How long the mic must be free before the recording ends.">
-            <input class="input w-24" type="number" min="1" max="600" bind:value={form.release_grace_secs} />
-            <span class="text-muted">seconds</span>
-          </Field>
-          <Field label="Discard shorter than" help="Auto recordings shorter than this are deleted.">
-            <input class="input w-24" type="number" min="0" max="3600" bind:value={form.min_duration_secs} />
-            <span class="text-muted">seconds</span>
-          </Field>
-        </div>
-      </Card>
-
-      <Card title="Hotkeys" description="Global shortcuts, e.g. ctrl+alt+R.">
-        {#each [['start_stop', 'Start / stop'], ['pause', 'Pause / resume'], ['split', 'Split into a new file'], ['marker', 'Add marker']] as const as [key, label] (key)}
-          <Field {label}>
-            <input class="input w-56 font-mono text-[13px]" placeholder="e.g. ctrl+alt+R" bind:value={form.hotkeys[key]} spellcheck="false" />
-          </Field>
-        {/each}
-      </Card>
-
-      <Card title="Startup">
-        <Toggle label="Start AudCap when I sign in to Windows" bind:checked={form.start_with_windows} />
-      </Card>
-    {/if}
-
-    {#if form && tab === 'dictation'}
-      <Card title="Dictation" description="Talk into any text field: your words are typed where the cursor is.">
-        {#snippet aside()}
-          <Toggle label="Dictation" hideLabel bind:checked={form!.dictation.enabled} />
-        {/snippet}
-        <div class={['flex flex-col gap-4 transition-opacity', !form.dictation.enabled && 'pointer-events-none opacity-50']}>
-          {#each DICTATION_KEYS as k (k.field)}
-            <Field label={k.label} help={k.help}>
-              <select class="input w-56" bind:value={form.dictation[k.field]} disabled={!!detecting}>
-                {#each keyOptions(form.dictation[k.field]) as o (o.id)}<option value={o.id}>{o.label}</option>{/each}
-              </select>
-              <button class="btn" onclick={() => detect(k.field)} disabled={!!detecting}
-                >{detecting === k.field ? 'Press a key…' : 'Detect…'}</button
-              >
-              {#if detectNote?.field === k.field}<span class="basis-full text-[12.5px] text-muted">{detectNote.text}</span>{/if}
+        {#if form && tab === 'recording'}
+          <Card title="Capture" description="Your microphone is recorded as “Me”, what your speakers play as “Others”.">
+            <Field label="Record">
+              <Segmented label="Record" bind:value={form.capture_mode} options={MODES} />
             </Field>
-          {/each}
-          <Field
-            label="Transcribe with"
-            help={form.dictation.engine === 'api'
-              ? form.speech_api.base_url && form.speech_api.model
-                ? form.dictation.api_phrases
-                  ? 'Each phrase is sent to the speech API while you keep talking; the text is pasted at once when you finish.'
-                  : 'The whole dictation is sent to the speech API when you stop talking, and pasted at once.'
-                : 'Set up the Speech API on the Transcription tab first.'
-              : 'The local transcriber turns each phrase into text while you keep talking.'}
-          >
-            <Segmented label="Transcribe with" bind:value={form.dictation.engine} options={DICTATION_ENGINES} />
-          </Field>
-          {#if form.dictation.engine === 'local'}
-          <Field
-            label="Paste the text"
-            help="“While I speak” types each phrase after a short pause, in hands-free mode. Hold to talk always pastes on release."
-          >
-            <Segmented label="Paste the text" bind:value={form.dictation.paste_mode} options={PASTE_MODES} />
-          </Field>
-          {/if}
-          <Field
-            label="Keep the mic ready"
-            help={form.dictation.mic_ready === 'off'
-              ? 'The mic opens when you press the key. Windows can take up to a second to start it, so the first words may be lost.'
-              : 'The mic stays open (Windows shows it as in use) and only the last 0.3 s is held in memory, so a dictation starts with your first word. Nothing is kept or sent unless you press the key.'}
-          >
-            <Segmented label="Keep the mic ready" bind:value={form.dictation.mic_ready} options={MIC_READY} />
-          </Field>
-          <Field
-            label="Shortest phrase"
-            help="While you talk, a pause sends what you said so far. A pause only does that once the phrase is this long, so a sentence read with small pauses (a number, a name) is transcribed whole. 0 = every pause. Longer pauses (2 s) always send."
-          >
-            <input class="input w-20" type="number" min="0" max="14" bind:value={form.dictation.min_phrase_secs} />
-            <span class="text-muted">s</span>
-          </Field>
-          <Field
-            label="Speech margin"
-            help="How far above the room's noise your voice must be. Raise it if background noise keeps phrases from ending; lower it if quiet words are missed. Try it with the test below."
-          >
-            <input class="input w-20" type="number" min="3" max="30" bind:value={form.dictation.noise_margin_db} />
-            <span class="text-muted">dB</span>
-          </Field>
-          <Toggle label="Keep the audio of each dictation" bind:checked={form.dictation.keep_audio} />
-          <div class="hint hint-neutral">
-            <span
-              >{form.dictation.engine === 'api'
-                ? 'Dictation uses the Speech API set on the Transcription tab.'
-                : 'Dictation needs the speech service (the transcriber) with a model loaded. If it is not running, the first dictation starts it.'}
-              Esc cancels. Audio is kept in the “dictation” folder inside the recordings folder.</span
-            >
-          </div>
-        </div>
-      </Card>
+            <Field label="Microphone">
+              <select class="input w-72" bind:value={form.mic_device} disabled={form.capture_mode === 'system'}>
+                <option value="">Windows default</option>
+                {#each mics as d (d.id)}<option value={d.id}>{d.name}</option>{/each}
+                {#if missing(form.mic_device, mics)}<option value={form.mic_device}>(device not connected)</option>{/if}
+              </select>
+            </Field>
+            <Field label="Speakers" help="The device your meeting app plays to.">
+              <select class="input w-72" bind:value={form.system_device} disabled={form.capture_mode === 'mic'}>
+                <option value="">Windows default</option>
+                {#each speakers as d (d.id)}<option value={d.id}>{d.name}</option>{/each}
+                {#if missing(form.system_device, speakers)}<option value={form.system_device}>(device not connected)</option>{/if}
+              </select>
+            </Field>
+          </Card>
 
-      <MicTest device={form.mic_device} margin={clampInt(form.dictation.noise_margin_db, 3, 30)} {active} />
-    {/if}
-
-    {#if form && tab === 'transcription'}
-      <Card
-        title="Speech API"
-        description="An OpenAI-compatible speech-to-text service, instead of the local transcriber. Recordings are sent to it a speaker at a time."
-      >
-        <Field label="Base URL" help="Up to /v1, e.g. https://api.openai.com/v1">
-          <input class="input min-w-[260px] flex-1" bind:value={form.speech_api.base_url} placeholder="https://api.openai.com/v1" spellcheck="false" autocomplete="off" />
-        </Field>
-        <Field label="API key" help="Leave blank if the server needs none.">
-          <input class="input min-w-[260px] flex-1" type={showKey ? 'text' : 'password'} bind:value={form.speech_api.api_key} spellcheck="false" autocomplete="off" />
-          <button class="btn btn-sm" onclick={() => (showKey = !showKey)}>{showKey ? 'Hide' : 'Show'}</button>
-        </Field>
-        <Field label="Model name" help="Pick one or type any model the server has, e.g. whisper-1">
-          <input class="input w-full max-w-[320px]" list="speech-models" bind:value={form.speech_api.model} placeholder="faster-whisper-large-v3" spellcheck="false" autocomplete="off" />
-          <datalist id="speech-models">
-            {#each SPEECH_MODELS as m (m)}<option value={m}></option>{/each}
-          </datalist>
-        </Field>
-        <Field label="Language" help="Sent with each piece; Auto-detect lets the server guess.">
-          <select class="input w-56" bind:value={form.speech_api.language}>
-            {#each speechLanguages(form.speech_api.language) as [code, name] (code)}<option value={code}>{name}</option>{/each}
-          </select>
-        </Field>
-        <div class="flex flex-wrap items-center gap-3">
-          <button class="btn" onclick={testSpeech} disabled={speechTesting}>{speechTesting ? 'Testing…' : 'Test connection'}</button>
-          {#if speechTest}
-            <span class={['text-[13px]', speechTest.ok ? 'text-ok' : 'text-danger']}>{speechTest.text}</span>
-          {/if}
-        </div>
-      </Card>
-
-
-    {/if}
-
-    {#if tab === 'transcription'}
-      <Card title="Transcription" description="Runs in the separate transcriber; one model is kept in memory.">
-        {#snippet aside()}
-          <div class="flex items-center gap-2.5">
-            <span class={['rounded-full px-2.5 py-0.5 text-xs font-medium', t.online ? 'bg-ok/12 text-ok' : 'bg-panel-2 text-muted']}
-              >{t.online ? 'Online' : 'Offline'}</span
-            >
-            <ServiceButton {tx} small />
-          </div>
-        {/snippet}
-        {#if tx.service.failure}
-          <div class="hint"><Icon name="alert" size={16} /> <span class="whitespace-pre-wrap">{tx.service.failure}</span></div>
+          <Card title="Storage">
+            <Field label="Recordings folder" stack>
+              <input class="input min-w-[240px] flex-1" bind:value={form.output_dir} spellcheck="false" />
+              <button class="btn" onclick={browse} disabled={picking}><Icon name="folder" size={16} /> Browse…</button>
+            </Field>
+            <Field label="Quality" help="Bitrate per channel. 24 kbps is plenty for speech.">
+              <input class="input w-20" type="number" min="6" max="128" bind:value={form.bitrate_kbps} />
+              <span class="w-9 text-muted">kbps</span>
+            </Field>
+          </Card>
         {/if}
-        {#if !t.online}
-          <div class="hint hint-neutral">
-            <span
-              >{tx.service.phase === 'starting'
-                ? 'Starting the transcriber… The first start sets up its Python environment and can take a few minutes.'
-                : 'Start the transcriber to load models and transcribe. Existing transcripts open without it. It keeps running after this window closes.'}</span
-            >
+
+        {#if form && tab === 'autorecord'}
+          <div class={['flex flex-col gap-7 transition-opacity', !form.auto_record && 'pointer-events-none opacity-50']}>
+            <Card title="Meeting apps" description="Recording starts when one of these takes the microphone.">
+              <Field label="Apps" stack>
+                {#each known as k (k.name)}
+                  <button
+                    type="button"
+                    class={[
+                      'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[13px] transition-colors',
+                      k.on ? 'border-accent bg-accent-soft text-fg' : 'border-line-strong text-muted hover:border-faint hover:text-fg',
+                    ]}
+                    aria-pressed={k.on}
+                    onclick={() => (k.on = !k.on)}
+                  >
+                    {#if k.on}<Icon name="check" size={14} />{/if}{k.name}
+                  </button>
+                {/each}
+              </Field>
+              <Field label="Other apps" help="Exe names, comma-separated.">
+                <input class="input w-72" placeholder="Discord, Signal" bind:value={custom} spellcheck="false" />
+              </Field>
+            </Card>
+
+            <Card title="Timing">
+              <Field label="Stop after" help="How long the mic must be free before the recording ends.">
+                <input class="input w-20" type="number" min="1" max="600" bind:value={form.release_grace_secs} />
+                <span class="w-9 text-muted">sec</span>
+              </Field>
+              <Field label="Discard shorter than" help="Auto recordings shorter than this are deleted.">
+                <input class="input w-20" type="number" min="0" max="3600" bind:value={form.min_duration_secs} />
+                <span class="w-9 text-muted">sec</span>
+              </Field>
+            </Card>
           </div>
         {/if}
-        {#if modelError}
-          <div class="hint"><Icon name="alert" size={16} /> {modelError}</div>
-        {/if}
-        {#each t.state?.models ?? [] as m (m.id)}
-          {@const e = t.state!.engine}
-          <div class="flex items-start gap-4 rounded-xl border border-line p-4">
-            <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-2 font-medium">
-                {m.label}
-                {#if e.loading === m.id}
-                  <span class="rounded-full bg-warn-soft px-2 py-0.5 text-[11.5px] text-warn">Loading…</span>
-                {:else if e.active === m.id && e.loaded === m.id}
-                  <span class="rounded-full bg-ok/12 px-2 py-0.5 text-[11.5px] text-ok">Loaded</span>
-                {:else if e.active === m.id && e.error}
-                  <span class="rounded-full bg-danger/12 px-2 py-0.5 text-[11.5px] text-danger" title={e.error}>Failed</span>
+
+        {#if form && tab === 'dictation'}
+          <div class={['flex flex-col gap-7 transition-opacity', !form.dictation.enabled && 'pointer-events-none opacity-50']}>
+            <Card title="Keys" description="Esc cancels a dictation.">
+              {#each DICTATION_KEYS as k (k.field)}
+                <Field label={k.label} help={k.help}>
+                  <select class="input w-52" bind:value={form.dictation[k.field]} disabled={!!detecting}>
+                    {#each keyOptions(form.dictation[k.field]) as o (o.id)}<option value={o.id}>{o.label}</option>{/each}
+                  </select>
+                  <button class="btn w-[104px] justify-center" onclick={() => detect(k.field)} disabled={!!detecting}
+                    >{detecting === k.field ? 'Press a key…' : 'Detect…'}</button
+                  >
+                  {#if detectNote?.field === k.field}<span class="basis-full text-right text-[12.5px] text-muted">{detectNote.text}</span>{/if}
+                </Field>
+              {/each}
+              <Field label="Hands-free shortcut" help="Starts and stops hands-free dictation from anywhere.">
+                {#if form.hotkeys.dictation}
+                  <kbd class="rounded-md border border-line-strong bg-panel-2 px-2 py-0.5 font-mono text-[12.5px]">{form.hotkeys.dictation}</kbd>
+                {:else}
+                  <span class="text-muted">None</span>
                 {/if}
+                <a href="#/settings/shortcuts" class="text-[13px] text-accent no-underline hover:underline">Change</a>
+              </Field>
+            </Card>
+
+            <Card title="Speech">
+              <Field label="Service" help="Where your speech is turned into text.">
+                <select class="input w-60" bind:value={form.dictation.service} onchange={() => (serviceTest = null)}>
+                  {#each choices(form.connections, 'dictation', form.dictation.service) as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
+                </select>
+                {#if dictService}
+                  <button class="btn" onclick={() => testService(dictService)} disabled={serviceTesting}>{serviceTesting ? 'Testing…' : 'Test'}</button>
+                {/if}
+                {#if dictService && problem(dictService)}
+                  <span class="basis-full text-right text-[12.5px] text-danger">{problem(dictService)}</span>
+                {:else if serviceTest}
+                  <span class={['basis-full text-right text-[12.5px]', serviceTest.ok ? 'text-ok' : 'text-danger']}>{serviceTest.text}</span>
+                {/if}
+              </Field>
+              {#if dictService?.kind === 'http'}
+                <Field label="Send phrases while I talk" help="Off: the whole dictation is sent when you stop.">
+                  <Toggle label="Send phrases while I talk" hideLabel bind:checked={form.dictation.api_phrases} />
+                </Field>
+              {/if}
+              {#if form.dictation.service === LOCAL}
+                <Field label="Paste the text" help="Hands-free only. Hold to talk always pastes on release.">
+                  <Segmented label="Paste the text" bind:value={form.dictation.paste_mode} options={PASTE_MODES} />
+                </Field>
+                <div class="text-[12.5px] text-muted">
+                  This PC needs the transcriber with a model loaded (see <a href="#/settings/transcription" class="text-accent no-underline hover:underline">Transcription</a>). If
+                  it is not running, the first dictation starts it.
+                </div>
+              {/if}
+              <div class="text-[12.5px] text-muted">
+                <a href="#/settings/services" class="text-accent no-underline hover:underline">Manage services</a>
               </div>
-              <p class="mt-1 text-[12.5px] text-muted">{m.description}</p>
-              {#if e.active === m.id && e.error}<p class="mt-1 text-[12.5px] text-danger">{e.error}</p>{/if}
-            </div>
-            <button
-              class="btn btn-sm"
-              disabled={!t.online || !!e.loading || e.loaded === m.id || jobsRunning}
-              title={jobsRunning ? 'Wait for the running transcription to finish' : undefined}
-              onclick={() => loadModel(m.id)}>Load</button
-            >
+            </Card>
+
+            <Card title="Audio">
+              <Field label="Audio input" help="System audio transcribes what your speakers play: handy for testing with a video.">
+                <Segmented label="Audio input" bind:value={form.dictation.source} options={DICTATION_SOURCES} />
+              </Field>
+              {#if form.dictation.source === 'mic'}
+                <Field
+                  label="Keep the mic ready"
+                  help={form.dictation.mic_ready === 'off'
+                    ? 'The mic opens when you press the key, so the first words may be lost.'
+                    : 'Windows shows the mic as in use. Only the last 0.3 s is held, and nothing is sent until you press the key.'}
+                >
+                  <Segmented label="Keep the mic ready" bind:value={form.dictation.mic_ready} options={MIC_READY} />
+                </Field>
+              {/if}
+              <Field label="Keep the audio" help="Saved in the “dictation” folder inside the recordings folder.">
+                <Toggle label="Keep the audio of each dictation" hideLabel bind:checked={form.dictation.keep_audio} />
+              </Field>
+            </Card>
+
+            <Card title="Fine-tuning" description="Try changes with the microphone test below.">
+              <Field label="Shortest phrase" help="A pause sends the phrase only once it is this long. 0 = every pause; 2 s pauses always send.">
+                <input class="input w-20" type="number" min="0" max="14" bind:value={form.dictation.min_phrase_secs} />
+                <span class="w-9 text-muted">sec</span>
+              </Field>
+              <Field label="Speech margin" help="How far your voice must rise above room noise. Raise it if phrases never end; lower it if quiet words are missed.">
+                <input class="input w-20" type="number" min="3" max="30" bind:value={form.dictation.noise_margin_db} />
+                <span class="w-9 text-muted">dB</span>
+              </Field>
+            </Card>
+
+            {#if form.dictation.source === 'mic'}
+              <MicTest device={form.mic_device} margin={clampInt(form.dictation.noise_margin_db, 3, 30)} {active} />
+            {/if}
           </div>
-        {/each}
-      </Card>
+        {/if}
+
+        {#if form && tab === 'transcription'}
+          <Card title="Service">
+            <Field label="Transcribe with" help="This PC uses the transcriber below.">
+              <select class="input w-60" bind:value={form.transcription.service}>
+                {#each choices(form.connections, 'recordings', form.transcription.service) as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
+              </select>
+              {#if recService && problem(recService)}
+                <span class="basis-full text-right text-[12.5px] text-danger">{problem(recService)}</span>
+              {/if}
+            </Field>
+            <div class="text-[12.5px] text-muted">
+              <a href="#/settings/services" class="text-accent no-underline hover:underline">Manage services</a>
+            </div>
+          </Card>
+        {/if}
+
+        {#if tab === 'transcription'}
+          <Card title="Transcriber on this PC" description="A separate program that keeps one model in memory.">
+            {#snippet aside()}
+              <div class="flex flex-none items-center gap-2.5">
+                <span class={['flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium', t.online ? 'bg-ok/12 text-ok' : 'bg-panel-2 text-muted']}
+                  ><span class={['size-1.5 rounded-full', t.online ? 'bg-ok' : 'bg-faint']}></span>{t.online ? 'Online' : 'Offline'}</span
+                >
+                <ServiceButton {tx} small />
+              </div>
+            {/snippet}
+            {#if tx.service.failure}
+              <div class="hint rounded-none"><Icon name="alert" size={16} /> <span class="whitespace-pre-wrap">{tx.service.failure}</span></div>
+            {/if}
+            {#if !t.online}
+              <div class="text-[12.5px] text-muted">
+                {tx.service.phase === 'starting'
+                  ? 'Starting the transcriber… The first start sets up its Python environment and can take a few minutes.'
+                  : 'Start the transcriber to load models and transcribe. Existing transcripts open without it. It keeps running after this window closes.'}
+              </div>
+            {/if}
+            {#if modelError}
+              <div class="hint rounded-none"><Icon name="alert" size={16} /> {modelError}</div>
+            {/if}
+            {#each t.state?.models ?? [] as m (m.id)}
+              {@const e = t.state!.engine}
+              <div class="flex items-center gap-4">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-2 font-medium">
+                    {m.label}
+                    {#if e.loading === m.id}
+                      <span class="rounded-full bg-warn-soft px-2 py-0.5 text-[11.5px] text-warn">Loading…</span>
+                    {:else if e.active === m.id && e.loaded === m.id}
+                      <span class="rounded-full bg-ok/12 px-2 py-0.5 text-[11.5px] text-ok">Loaded</span>
+                    {:else if e.active === m.id && e.error}
+                      <span class="rounded-full bg-danger/12 px-2 py-0.5 text-[11.5px] text-danger" title={e.error}>Failed</span>
+                    {/if}
+                  </div>
+                  <p class="mt-0.5 text-[12.5px] text-muted">{m.description}</p>
+                  {#if e.active === m.id && e.error}<p class="mt-1 text-[12.5px] text-danger">{e.error}</p>{/if}
+                </div>
+                <button
+                  class="btn btn-sm"
+                  disabled={!t.online || !!e.loading || e.loaded === m.id || jobsRunning}
+                  title={jobsRunning ? 'Wait for the running transcription to finish' : undefined}
+                  onclick={() => loadModel(m.id)}>Load</button
+                >
+              </div>
+            {/each}
+          </Card>
+        {/if}
+
+        {#if form && tab === 'transcription'}
+          <Card title="Summaries" description="Turns a transcript into a follow-up email. The transcript is sent to this service.">
+            <Field label="Summarize with" help="An LLM from Settings → Services.">
+              <select class="input w-60" bind:value={form.summary.service}>
+                {#each choices(form.connections, 'summary', form.summary.service) as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
+              </select>
+              {#if sumService && problem(sumService)}
+                <span class="basis-full text-right text-[12.5px] text-danger">{problem(sumService)}</span>
+              {/if}
+            </Field>
+            <Field label="Prompt" help="summary-prompt.md in the recordings folder. Edit it in any text editor; changes apply to the next summary.">
+              <button class="btn" onclick={() => local.openFolder().catch((e) => (saveError = (e as Error).message))}>Open folder</button>
+            </Field>
+          </Card>
+        {/if}
+
+        {#if form && tab === 'services'}
+          {#each form.connections as c, i (c.id)}
+            <ServiceCard
+              bind:connection={form.connections[i]}
+              usedBy={usedBy(form, c.id)}
+              ondelete={() => form && (form.connections = form.connections.filter((x) => x.id !== c.id))}
+              onduplicate={() => form && (form.connections = duplicateService(form.connections, c.id))}
+            />
+          {:else}
+            <div class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-line-strong px-6 py-12 text-center">
+              <span class="text-faint"><Icon name="cloud" size={28} /></span>
+              <p class="m-0 font-medium">No services yet</p>
+              <p class="m-0 text-[12.5px] text-muted">Until you add one, everything runs on this PC. Use “Add service” above.</p>
+            </div>
+          {/each}
+        {/if}
+
+        {#if form && tab === 'shortcuts'}
+          <Card title="Recording">
+            {#each HOTKEYS as [key, label] (key)}
+              <Field {label}>{@render hotkeyInput(key, 'e.g. ctrl+alt+R')}</Field>
+            {/each}
+          </Card>
+          <Card title="Dictation">
+            <Field label="Hands-free dictation" help="Starts and stops hands-free dictation.">{@render hotkeyInput('dictation', 'e.g. ctrl+alt+D')}</Field>
+            <div class="text-[12.5px] text-muted">
+              The hold-to-talk and double-tap keys are on the <a href="#/settings/dictation" class="text-accent no-underline hover:underline">Dictation</a> page.
+            </div>
+          </Card>
+        {/if}
+
+        {#if form && tab === 'general'}
+          <Card title="Startup">
+            <Field label="Start with Windows" help="Start AudCap in the tray when you sign in.">
+              <Toggle label="Start AudCap when I sign in to Windows" hideLabel bind:checked={form.start_with_windows} />
+            </Field>
+          </Card>
+          <Card title="Appearance">
+            <Field label="Theme" help="Applies right away. No need to save.">
+              <Segmented label="Theme" bind:value={theme} options={THEMES} />
+            </Field>
+          </Card>
+        {/if}
+      </div>
+    </div>
+
+    {#if dirty || saveError || justSaved}
+      <div class="flex flex-none items-center gap-3 border-t border-line bg-panel px-6 py-3 lg:px-10">
+        {#if saveError}
+          <span class="flex min-w-0 flex-1 items-center gap-1.5 text-[13px] text-danger"><Icon name="alert" size={16} /> {saveError}</span>
+        {:else if dirty}
+          <span class="flex flex-1 items-center gap-2 text-[13px] text-muted"
+            ><span class="size-2 rounded-full bg-accent"></span>Unsaved changes</span
+          >
+        {:else}
+          <span class="flex flex-1 items-center gap-1.5 text-[13px] text-ok"><Icon name="check" size={16} /> Saved</span>
+        {/if}
+        {#if dirty}
+          <button class="btn" onclick={discard} disabled={saving}>Discard</button>
+          <button class="btn btn-primary" onclick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+        {/if}
+      </div>
     {/if}
   </div>
 </div>
-
-{#if dirty || saveError || justSaved}
-  <div class="pointer-events-none fixed inset-x-0 bottom-5 flex justify-center px-4">
-    <div class="pointer-events-auto flex items-center gap-3 rounded-2xl border border-line bg-raised py-2.5 pr-2.5 pl-4 shadow-xl">
-      {#if saveError}
-        <span class="flex items-center gap-1.5 text-[13px] text-danger"><Icon name="alert" size={16} /> {saveError}</span>
-      {:else if dirty}
-        <span class="text-[13px] text-muted">You have unsaved changes</span>
-      {:else}
-        <span class="flex items-center gap-1.5 text-[13px] text-ok"><Icon name="check" size={16} /> Saved</span>
-      {/if}
-      {#if dirty}
-        <button class="btn" onclick={discard} disabled={saving}>Discard</button>
-        <button class="btn btn-primary" onclick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
-      {/if}
-    </div>
-  </div>
-{/if}

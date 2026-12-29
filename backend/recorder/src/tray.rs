@@ -8,6 +8,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem,
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::config::{CaptureMode, Config};
+use crate::connections::{self, Choice, Feature};
 use crate::controller::State;
 use crate::dictation::service::{self, MenuView};
 
@@ -75,12 +76,14 @@ pub fn tooltip(state: &State, elapsed: Duration) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuCommand {
     StartStop,
     PauseResume,
     Split,
     Marker,
+    /// Start or stop hands-free dictation (hotkey only, no menu item).
+    Dictate,
     ToggleAuto,
     Mode(CaptureMode),
     /// A model in the speech service submenu: start the service with it, or
@@ -88,6 +91,10 @@ pub enum MenuCommand {
     SpeechModel(&'static str),
     /// Stop the speech (transcriber) service.
     StopSpeech,
+    /// Use this service for dictation: `connections::LOCAL` or a connection id.
+    DictationService(String),
+    /// Use this service for Transcribe on the Recordings page.
+    TranscriptionService(String),
     OpenFolder,
     Recordings,
     Settings,
@@ -109,6 +116,8 @@ pub struct Tray {
     speech_stop: MenuItem,
     /// What the speech submenu shows now; `None` = re-apply on the next `set_service`.
     speech_view: Option<MenuView>,
+    dictation_service: ServicePicker,
+    transcription_service: ServicePicker,
     open_folder: MenuItem,
     recordings: MenuItem,
     settings: MenuItem,
@@ -136,6 +145,8 @@ impl Tray {
             speech.append(item)?;
         }
         speech.append_items(&[&PredefinedMenuItem::separator(), &speech_stop])?;
+        let dictation_service = ServicePicker::new("Dictation service");
+        let transcription_service = ServicePicker::new("Transcription service");
         let open_folder = MenuItem::new("Open recordings folder", true, None);
         let recordings = MenuItem::new("Recordings…", true, None);
         let settings = MenuItem::new("Settings…", true, None);
@@ -149,6 +160,8 @@ impl Tray {
             &auto,
             &capture,
             &PredefinedMenuItem::separator(),
+            &dictation_service.menu,
+            &transcription_service.menu,
             &speech,
             &PredefinedMenuItem::separator(),
             &open_folder,
@@ -179,6 +192,8 @@ impl Tray {
             speech_models,
             speech_stop,
             speech_view: None,
+            dictation_service,
+            transcription_service,
             open_folder,
             recordings,
             settings,
@@ -222,6 +237,10 @@ impl Tray {
             Some(MenuCommand::StopSpeech)
         } else if let Some((model, _)) = self.speech_models.iter().find(|(_, item)| is(item.id())) {
             Some(MenuCommand::SpeechModel(model))
+        } else if let Some(v) = self.dictation_service.value_for(id) {
+            Some(MenuCommand::DictationService(v))
+        } else if let Some(v) = self.transcription_service.value_for(id) {
+            Some(MenuCommand::TranscriptionService(v))
         } else if is(self.open_folder.id()) {
             Some(MenuCommand::OpenFolder)
         } else if is(self.recordings.id()) {
@@ -262,11 +281,49 @@ impl Tray {
 
     /// Check items toggle themselves on click; call after any click or config
     /// change to re-assert what the config says.
-    pub fn sync_checks(&self, config: &Config) {
+    pub fn sync_checks(&mut self, config: &Config) {
         self.auto.set_checked(config.auto_record);
         for (mode, item) in &self.modes {
             item.set_checked(*mode == config.capture_mode);
         }
+        self.dictation_service.show(connections::tray_choices(&config.connections, Feature::Dictation, &config.dictation.service));
+        self.transcription_service.show(connections::tray_choices(&config.connections, Feature::Recordings, &config.transcription.service));
+    }
+}
+
+/// A submenu that picks one service (`connections::tray_choices`), the one in use ticked.
+struct ServicePicker {
+    menu: Submenu,
+    /// (value, item), in menu order.
+    items: Vec<(String, CheckMenuItem)>,
+}
+
+impl ServicePicker {
+    fn new(title: &str) -> Self {
+        Self { menu: Submenu::new(title, true), items: Vec::new() }
+    }
+
+    /// Rebuilds the items when the list changed; always re-asserts the ticks
+    /// (a check item toggles itself on click).
+    fn show(&mut self, choices: Vec<Choice>) {
+        let same = self.items.len() == choices.len()
+            && self.items.iter().zip(&choices).all(|((v, item), c)| *v == c.value && item.text() == c.label);
+        if !same {
+            while self.menu.remove_at(0).is_some() {}
+            self.items = choices.iter().map(|c| (c.value.clone(), CheckMenuItem::new(&c.label, true, false, None))).collect();
+            for (_, item) in &self.items {
+                if let Err(e) = self.menu.append(item) {
+                    tracing::warn!("tray service item: {e}");
+                }
+            }
+        }
+        for ((_, item), c) in self.items.iter().zip(&choices) {
+            item.set_checked(c.checked);
+        }
+    }
+
+    fn value_for(&self, id: &MenuId) -> Option<String> {
+        self.items.iter().find(|(_, item)| item.id() == id).map(|(v, _)| v.clone())
     }
 }
 
