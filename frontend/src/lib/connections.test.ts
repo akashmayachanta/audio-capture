@@ -11,6 +11,7 @@ const conn = (id: string, kind: string, base_url = 'http://x/v1', model = 'm'): 
   model,
   language: 'en',
   config_dir: '',
+  thinking: '',
 })
 const preset = (key: string) => PRESETS.find((p) => p.key === key)!
 
@@ -33,7 +34,7 @@ describe('presets', () => {
     expect(preset('office-ws').make()).toMatchObject({ name: 'Office speech service', kind: 'ws', base_url: '', model: '' })
     expect(preset('claude').make()).toMatchObject({ name: 'Claude', kind: 'claude', config_dir: '' })
     expect(preset('http').make()).toMatchObject({ name: 'Speech server', kind: 'http', model: 'faster-whisper-large-v3' })
-    expect(preset('llm').make()).toMatchObject({ name: 'LLM', kind: 'llm', base_url: '', model: '' })
+    expect(preset('llm').make()).toMatchObject({ name: 'LLM', kind: 'llm', base_url: '', model: '', thinking: '' })
     expect(PRESETS.map((p) => p.label)).toEqual(['Groq', 'OpenAI', 'Office speech service (WebSocket)', 'Claude', 'Other OpenAI-compatible server', 'LLM for summaries (OpenAI-compatible)'])
   })
 })

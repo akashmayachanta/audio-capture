@@ -24,6 +24,8 @@ export type Connection = {
   language: string
   /** claude only: the Claude Code folder; empty = the default sign-in */
   config_dir: string
+  /** llm only: `on`, `off`, or empty = the server decides */
+  thinking: string
   [extra: string]: unknown
 }
 export type PasteMode = 'live' | 'end'

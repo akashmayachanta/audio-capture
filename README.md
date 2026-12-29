@@ -150,7 +150,8 @@ update, client requirements or interview notes, or whatever your own prompt asks
 1. **Settings → Services → + Add service → LLM for summaries**: fill in the address
    (up to `/v1`), key and model of any OpenAI-compatible chat API, then **Test** and
    save. The first LLM you add is picked for summaries; change it in **Settings →
-   Transcription → Summaries**.
+   Transcription → Summaries**. **Thinking** turns a model's reasoning on or off
+   (e.g. Qwen on Ollama); **Server default** sends nothing about it.
 2. On a transcribed recording open **Summary**, pick a prompt, type the attendees
    (optional; the transcript only knows Me and Others) and click **Summarize**. Keep the window open
    until it is done.
@@ -234,6 +235,7 @@ api_key = ""
 model = "faster-whisper-large-v3"   # optional for ws
 language = "en"                # "" = auto-detect
 config_dir = ""                # claude only: the Claude Code folder; "" = the default sign-in
+thinking = ""                  # llm only: "on" | "off"; "" = the server decides
 ```
 
 Logs: `%APPDATA%\AudCap\logs` (`AUDCAP_LOG=debug` for more).

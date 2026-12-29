@@ -68,14 +68,26 @@ fn parse_reply(body: &str) -> Result<String, String> {
     }
 }
 
+/// Only what every server takes: some models refuse `temperature` or `max_tokens`, so
+/// `reasoning_effort` goes along only when the user chose. Ollama ignores its own `think`
+/// field on this endpoint; there `none` turns thinking off.
+fn request_body(c: &Connection, messages: Value) -> Value {
+    let mut body = json!({ "model": c.model, "messages": messages });
+    match c.thinking.as_str() {
+        "on" => body["reasoning_effort"] = json!("high"),
+        "off" => body["reasoning_effort"] = json!("none"),
+        _ => {}
+    }
+    body
+}
+
 fn chat(c: &Connection, messages: Value, timeout: Duration) -> Result<String, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into();
     let mut req = agent.post(format!("{}/chat/completions", c.base_url.trim_end_matches('/'))).header("Content-Type", "application/json");
     if !c.api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", c.api_key));
     }
-    // Only what every server takes: some models refuse `temperature` or `max_tokens`.
-    let body = json!({ "model": c.model, "messages": messages }).to_string();
+    let body = request_body(c, messages).to_string();
     let mut resp = req.send(body.as_bytes()).map_err(|e| format!("Couldn't reach {}: {e}", c.base_url))?;
     let status = resp.status().as_u16();
     let text = resp.body_mut().read_to_string().map_err(|e| format!("Reading the LLM's reply: {e}"))?;
@@ -135,6 +147,14 @@ mod tests {
         assert!(m.ends_with("# Transcript\n\nT\n"));
         assert!(user_message(&d, "", &["me"], "T").contains("Audio: microphone only"));
         assert!(user_message(&d, "", &["others"], "T").contains("Audio: system audio only"));
+    }
+
+    #[test]
+    fn thinking_is_only_mentioned_when_it_was_chosen() {
+        let body = |thinking: &str| request_body(&Connection { model: "m".into(), thinking: thinking.into(), ..Connection::default() }, json!([]));
+        assert_eq!(body(""), json!({ "model": "m", "messages": [] }), "a server that doesn't know the field may refuse it");
+        assert_eq!(body("off")["reasoning_effort"], "none");
+        assert_eq!(body("on")["reasoning_effort"], "high");
     }
 
     #[test]

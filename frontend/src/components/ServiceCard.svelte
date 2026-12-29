@@ -100,7 +100,15 @@
           {#each SPEECH_MODELS as m (m)}<option value={m}></option>{/each}
         </datalist>
       </Field>
-      {#if !llm}
+      {#if llm}
+        <Field label="Thinking" help="For models that can think first, such as Qwen on Ollama. Off is faster. Some servers refuse On or Off; then use Server default.">
+          <select class="input w-56" bind:value={connection.thinking}>
+            <option value="">Server default</option>
+            <option value="on">On</option>
+            <option value="off">Off</option>
+          </select>
+        </Field>
+      {:else}
         <Field label="Language" help="Auto-detect lets the server guess.">
           <select class="input w-56" bind:value={connection.language}>
             {#each speechLanguages(connection.language) as [code, name] (code)}<option value={code}>{name}</option>{/each}

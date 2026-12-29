@@ -29,6 +29,8 @@ pub struct Connection {
     pub language: String,
     /// `claude` only: the Claude Code folder; empty = the default sign-in.
     pub config_dir: String,
+    /// `llm` only: `on`, `off`, or empty = the server decides.
+    pub thinking: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -44,6 +46,7 @@ impl Default for Connection {
             model: String::new(),
             language: String::new(),
             config_dir: String::new(),
+            thinking: String::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -96,6 +99,10 @@ impl Connection {
         self.language = api.language;
         self.config_dir = self.claude_voice().config_dir;
         self.kind = self.kind.trim().to_ascii_lowercase();
+        self.thinking = self.thinking.trim().to_ascii_lowercase();
+        if !matches!(self.thinking.as_str(), "on" | "off") {
+            self.thinking.clear();
+        }
         self.id = self.id.trim().to_string();
         self.name = self.name.trim().to_string();
         // TOML has no null.
@@ -276,6 +283,14 @@ mod tests {
         assert_eq!(c.config_dir, "C:\\x");
         assert_eq!(c.extra.len(), 1);
         assert_eq!(c.extra["region"], "eu");
+    }
+
+    #[test]
+    fn thinking_is_on_off_or_up_to_the_server() {
+        let t = |s: &str| Connection { thinking: s.into(), ..Connection::default() }.sanitized().thinking;
+        assert_eq!((t(" Off "), t("ON"), t(""), t("maybe")), ("off".into(), "on".into(), String::new(), String::new()));
+        let old: Connection = serde_json::from_str(r#"{"id":"l","kind":"llm"}"#).unwrap();
+        assert_eq!(old.thinking, "", "a config from before this setting");
     }
 
     #[test]

@@ -20,10 +20,10 @@ export const KINDS: Record<KnownKind, { label: string } & Record<Feature, boolea
 export const kindOf = (c: Connection) => (c.kind in KINDS ? KINDS[c.kind as KnownKind] : null)
 
 /** A connection's known fields, without the id (`Omit` on `Connection` would lose them to its index signature). */
-export type NewConnection = Pick<Connection, 'name' | 'kind' | 'base_url' | 'api_key' | 'model' | 'language' | 'config_dir'>
+export type NewConnection = Pick<Connection, 'name' | 'kind' | 'base_url' | 'api_key' | 'model' | 'language' | 'config_dir' | 'thinking'>
 export type Preset = { key: 'groq' | 'openai' | 'office-ws' | 'claude' | 'http' | 'llm'; label: string; make: () => NewConnection }
 
-const blank = { base_url: '', api_key: '', model: '', language: 'en', config_dir: '' }
+const blank = { base_url: '', api_key: '', model: '', language: 'en', config_dir: '', thinking: '' }
 
 export const PRESETS: Preset[] = [
   { key: 'groq', label: 'Groq', make: () => ({ ...blank, name: 'Groq', kind: 'http', base_url: 'https://api.groq.com/openai/v1', model: 'whisper-large-v3-turbo' }) },
