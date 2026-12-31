@@ -10,7 +10,7 @@ transcribes recordings, on this machine or through a speech API.
 - **Manual** start/stop, pause, split and markers from the tray or hotkeys.
 - **Dictation**: hold Right Alt, speak, release; the text is typed where your
   cursor is.
-- **Transcription**: the local transcriber (Python, on-device) or any
+- **Transcription**: on this PC (built in, offline) or through any
   OpenAI-compatible speech API.
 
 ## Using it
@@ -44,7 +44,7 @@ meeting), red (recording) or amber (paused).
 - **Settings**, with a menu on the left: **Recording** (capture devices, folder,
   quality), **Auto-record** (meeting apps, timing), **Dictation** (keys, service,
   audio input, fine-tuning, microphone test), **Transcription** (the service
-  recordings use, the LLM for summaries, the local transcriber's models), **Services** (the speech
+  recordings use, the LLM for summaries, the language for This PC), **Services** (the speech
   servers and LLMs), **Shortcuts** (all global hotkeys) and **General** (start with Windows,
   theme). **Save** writes `config.toml`; the tray picks it up right away.
 - The window opens maximised.
@@ -53,7 +53,7 @@ meeting), red (recording) or amber (paused).
 
 Set each speech server up once on **Settings → Services**, then pick one per
 feature: **Dictation → Service** and **Transcription → Service**. **This PC**
-means the local transcriber. **+ Add service** has presets:
+means the speech recognition built into AudCap: offline, nothing to install. **+ Add service** has presets:
 
 | Preset | Type | Fills in |
 |---|---|---|
@@ -80,13 +80,16 @@ recordings. Old config files (`[speech_api]`, the dictation server fields,
 | **Ctrl+Alt+D** | starts or stops hands-free dictation (change it in Settings → Dictation) |
 | **Esc** | cancels |
 
-A rounded badge shows the state: a red moving waveform while it listens, a microphone
-while it transcribes or on an error.
-With **Service: This PC** dictation uses the local transcriber; if it isn't
-running, the first dictation starts it. The tray's **Speech service** menu starts, stops or switches its
-model; its title shows the transcriber's state. The tray's **Dictation service**
+A small pill at the bottom of the screen shows the state: your voice as a moving red waveform
+while it listens, a calm wave while the model loads (amber) or the last text is on its way
+(indigo). With **This PC**, a card above it shows what it hears as you speak. The words correct
+themselves until the sentence is finished; only then are they typed into your app, so this
+works over any app, a terminal included.
+
+With **Service: This PC** the speech recognition built into AudCap does it,
+offline. The first dictation after a break takes about a second longer (the model loads). The tray's **Dictation service**
 and **Transcription service** menus switch between This PC and the services on
-**Settings → Services**; the one in use is ticked. Keys and paste mode are in **Settings → Dictation**. Phrases end at
+**Settings → Services**; the one in use is ticked. Keys and paste mode are in **Settings → Dictation**. For an HTTP service, phrases end at
 pauses: speech has to be **Speech margin** dB (default 10) above the room's
 noise, which AudCap measures as you talk. **Audio input** can be the microphone or **System audio** (what your speakers play), for dictating from a video or a call. **Test microphone** on the same page
 shows the level, the noise floor and the threshold live. Clips are kept in
@@ -105,22 +108,15 @@ and system channels are transcribed separately, so every line is **Me** or
 **Others**. **Settings → Transcription → Service** decides which of the two
 below does it.
 
-**Local transcriber** (`backend\transcriber\`, Python, [uv](https://docs.astral.sh/uv/)).
-Pick **Service: This PC**. Start it with **Start** in Settings → Transcription (it keeps running after the
-window closes), or by hand:
-
-```powershell
-cd backend\transcriber
-uv sync
-uv run python -m app         # http://127.0.0.1:8765/
-```
-
-Load a model in Settings → Transcription: **Cactus Whistle** (default, fast,
-several languages) or **Underdog Bark 3.0** (English, more accurate; uses Intel
-graphics when available). Its own settings are in
-`backend\transcriber\settings.toml`; models are cached in
-`%LOCALAPPDATA%\AudCap\transcriber`. It must read the same folder AudCap saves
-to.
+**This PC**: [TinyASR](https://github.com/dkaraush/tinyasr) on the CPU, offline, built into
+`audcap.exe` with its English/Russian/Ukrainian model. It recognizes the language set in
+**Settings → Transcription → Language**. **Auto** detects English, Hindi or Telugu, once per dictation and once per side of a recording. It writes what was said; it does not translate. Hindi, Telugu and other languages
+in that list are a one-time download (30 to 39 MB, from Hugging Face). **Custom words** there are names
+and terms it should listen for, such as `PostgreSQL`: add the ones it gets wrong (at most 64). They help,
+but do not always win. A dictation goes ahead of a
+recording that is being transcribed. For a language not in the list, put its model file (such as
+`pl-cs-sk.tzf.gz`, from the `models` folder of the TinyASR repo) into `%APPDATA%\AudCap\models` and set
+`language = "pl"` under `[transcription]` in `config.toml`.
 
 **An HTTP service**: any OpenAI-compatible `/audio/transcriptions` endpoint
 (OpenAI, Groq, a local Whisper server), set up on Settings → Services and picked
@@ -203,7 +199,6 @@ trigger_apps = ["Teams", "Zoom", "Webex", "Slack", "Chrome", "Edge", "Firefox"]
 release_grace_secs = 10        # stop this long after the meeting app releases the mic
 min_duration_secs = 30
 start_with_windows = false
-transcriber_dir = ""           # empty = found next to the exe or in the repo
 web_port = 8766                # local API for other apps; 0 = off; read when the tray starts
 
 [hotkeys]
@@ -220,12 +215,14 @@ toggle_key = "RightAlt"        # double-tap; "" = off
 keep_audio = true
 max_secs = 300
 paste_mode = "live"            # live = as you speak (hands-free); end = all at once
-service = "local"              # "local" = the transcriber on this PC, or a [[connections]] id
+service = "local"              # "local" = this PC, or a [[connections]] id
 api_phrases = true             # HTTP service: send each phrase while you talk
 noise_margin_db = 10           # speech must be this many dB above the room noise (3-30)
 
 [transcription]
-service = "whisper-max"        # what Transcribe uses: "local" or an HTTP [[connections]] id
+service = "whisper-max"        # what Transcribe uses: "local" (this PC) or an HTTP [[connections]] id
+language = "en"                # the language spoken, on this PC (dictation too); "auto" = en, hi or te
+words = []                     # names and terms to listen for, on this PC (dictation too)
 
 [summary]
 service = ""                   # an LLM [[connections]] id; "" = none
@@ -258,16 +255,15 @@ only:
 | `DELETE recording?id=` | the recording, sidecar, transcript and summaries |
 | `GET audio?id=` | the `.opus` (Range for seeking) |
 | `GET pcm?id=&ch=&start=&secs=` | one channel as 16 kHz WAV |
-| `GET transcriber`, `POST transcriber/start` | start the local transcriber |
 | `GET/PUT speech/settings`, `POST speech/test` | the HTTP service recordings use (the Transcription one, else the first HTTP service); PUT edits it in place and never changes which service a feature uses. `speech/test` tests any service (body = a `[[connections]]` entry; no `kind` = http) |
-| `GET speech/jobs`, `POST speech/transcribe`, `POST speech/cancel` | speech-server jobs; `speech/jobs` also gives `uses` (`local`/`api`), `name` and `problem` for Settings → Transcription's choice |
+| `GET speech/jobs`, `POST speech/transcribe`, `POST speech/cancel` | transcription jobs, with the service picked in Settings → Transcription (this PC included); `speech/jobs` also gives `uses` (`local`/`api`), `name` and `problem` for Settings → Transcription's choice |
 
 ## Layout
 
 ```
 frontend/               Svelte app (the window's UI) -> frontend/dist, embedded in the exe
-backend/recorder/       Rust crate -> audcap.exe (tray, capture, window, local API, speech API jobs)
-backend/transcriber/    local transcriber (Python, uv)
+backend/recorder/       Rust crate -> audcap.exe (tray, capture, window, local API, transcription)
+backend/tinyasr/        speech recognition on this PC (copy of github.com/dkaraush/tinyasr + its English model)
 build.ps1               builds the frontend, then the exe
 copy-release.bat        installs the release exe in C:\Drive\Software\Apps\audio-capture and starts it
 ```

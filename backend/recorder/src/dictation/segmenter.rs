@@ -6,7 +6,7 @@ use crate::audio::FRAME;
 
 /// The lowest speech threshold (on `level_of`'s 0..1 scale; about -44 dBFS), and the
 /// threshold while the room's noise floor is still unknown.
-const SPEECH_LEVEL: f32 = 0.12;
+pub const SPEECH_LEVEL: f32 = 0.12;
 /// The noise floor is the quietest frame of the last 3 s (minimum statistics):
 /// pauses between words reach it even in continuous speech.
 const FLOOR_FRAMES: usize = 150;
@@ -117,7 +117,7 @@ impl Segmenter {
     }
 
     /// Phrases shorter than `secs` are not cut at a normal pause (`[dictation] min_phrase_secs`):
-    /// a sentence read with small pauses ("4 7 3 9") reaches the transcriber whole, with its context.
+    /// a sentence read with small pauses ("4 7 3 9") is transcribed whole, with its context.
     pub fn with_min_phrase(mut self, secs: f32) -> Self {
         self.min_phrase = (secs.max(0.0) * 50.0) as usize; // 50 frames a second
         self

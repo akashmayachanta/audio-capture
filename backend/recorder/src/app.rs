@@ -20,8 +20,7 @@ use crate::autostart;
 use crate::config::{self, Config, ConfigWatcher};
 use crate::controller::{Action, Controller, Input, State};
 use crate::detect::mic_usage::{self, UsageTracker};
-use crate::dictation::service::{ServiceState, SpeechService};
-use crate::dictation::{self, Dictation};
+use crate::dictation::Dictation;
 use crate::hotkeys::Hotkeys;
 use crate::power::{self, PowerEvent};
 use crate::recorder::Recorder;
@@ -42,8 +41,6 @@ pub struct App {
     recorder: Option<Recorder>,
     tray: Tray,
     hotkeys: Hotkeys,
-    /// The transcriber ("speech service"): the tray submenu and dictation.
-    speech: SpeechService,
     /// Hold or double-tap a key to dictate into the focused field.
     dictation: Dictation,
     detector: Receiver<BTreeSet<String>>,
@@ -80,7 +77,7 @@ impl App {
         device::watch_default_devices(move || {
             let _ = dev_tx.send(());
         });
-        let web_host = crate::web_api::server::ServerHost::new(config_path.clone(), config::app_dir().join("logs").join("transcriber.log"));
+        let web_host = crate::web_api::server::ServerHost::new(config_path.clone());
         if let Err(e) = crate::web_api::server::spawn(config.web_port, std::sync::Arc::new(web_host)) {
             tracing::warn!("recordings API not started on port {}: {e}", config.web_port);
         }
@@ -96,7 +93,6 @@ impl App {
             recorder: None,
             tray,
             hotkeys,
-            speech: SpeechService::new(config::app_dir().join("logs").join("transcriber.log")),
             dictation,
             detector,
             device_changes,
@@ -159,13 +155,7 @@ impl App {
             let elapsed = self.recorder.as_ref().map(Recorder::elapsed).unwrap_or_default();
             self.tray.update(self.controller.state(), elapsed);
             let now = Instant::now();
-            let service = self.speech.poll(now);
-            self.tray.set_service(self.speech.menu(service));
-            for message in self.speech.take_errors() {
-                self.notify(&message);
-            }
-            let env = dictation::Env { speech: &self.speech, service, transcriber_dir: &self.config.transcriber_dir };
-            let notices = self.dictation.poll(now, &env);
+            let notices = self.dictation.poll(now);
             for message in notices {
                 self.notify(&message);
             }
@@ -228,25 +218,6 @@ impl App {
                 // Takes effect from the next recording.
                 self.config.capture_mode = mode;
                 self.save_config();
-            }
-            MenuCommand::SpeechModel(model) => {
-                let result = match self.speech.poll(Instant::now()) {
-                    ServiceState::Down => self.speech.start(&self.config.transcriber_dir, Some(model)),
-                    ServiceState::Up => self.speech.load(model),
-                    ServiceState::Starting | ServiceState::Stopping => Ok(()),
-                };
-                if let Err(e) = result {
-                    self.notify(&e);
-                }
-                self.tray.invalidate_service();
-            }
-            MenuCommand::StopSpeech => {
-                let now = Instant::now();
-                if matches!(self.speech.poll(now), ServiceState::Up | ServiceState::Starting) {
-                    if let Err(e) = self.speech.stop(now) {
-                        self.notify(&e);
-                    }
-                }
             }
             MenuCommand::DictationService(id) => {
                 self.config.dictation.service = id;

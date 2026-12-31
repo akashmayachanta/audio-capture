@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mergeRecordings, note, playerAction, progressLabel, sameFolder, transcribeProblem, type Job, type LocalRecording } from './recordings'
+import { mergeRecordings, note, playerAction, progressLabel, transcribeProblem, type Job, type LocalRecording } from './recordings'
 
 const rec = (id: string): LocalRecording => ({
   id,
@@ -34,15 +34,6 @@ describe('mergeRecordings', () => {
   })
 })
 
-describe('sameFolder', () => {
-  it('ignores case, slash direction and a trailing slash', () => {
-    expect(sameFolder('C:\\Users\\A\\Documents\\AudCap\\', 'c:/users/a/documents/audcap')).toBe(true)
-  })
-  it('tells different folders apart', () => {
-    expect(sameFolder('C:\\Rec', 'C:\\Rec2')).toBe(false)
-  })
-})
-
 describe('playerAction', () => {
   const row = (transcribed: boolean, state?: Job['state']) => ({ ...rec('a.opus'), transcribed, job: state ? job(1, 'a.opus', 1, state) : null })
   it('is Transcribe, then Cancel while it runs, then Redo', () => {
@@ -71,17 +62,10 @@ describe('note', () => {
 })
 
 describe('transcribeProblem', () => {
-  const ok = { uses: 'local' as const, online: true, folderMismatch: false, modelReady: true, serviceProblem: '' }
-  it('names the first thing in the way', () => {
-    expect(transcribeProblem(ok)).toBeNull()
-    expect(transcribeProblem({ ...ok, uses: null })).toBe('loading')
-    expect(transcribeProblem({ ...ok, online: false, modelReady: false })).toBe('offline')
-    expect(transcribeProblem({ ...ok, folderMismatch: true, modelReady: false })).toBe('folder')
-    expect(transcribeProblem({ ...ok, modelReady: false })).toBe('model')
-  })
-  it('ignores the transcriber on this PC when a service is used', () => {
-    const api = { ...ok, uses: 'api' as const, online: false, modelReady: false }
-    expect(transcribeProblem(api)).toBeNull()
-    expect(transcribeProblem({ ...api, serviceProblem: 'No model' })).toBe('service')
+  it('waits for the settings, then only a service can be in the way', () => {
+    expect(transcribeProblem({ uses: null, serviceProblem: '' })).toBe('loading')
+    expect(transcribeProblem({ uses: 'local', serviceProblem: '' })).toBeNull()
+    expect(transcribeProblem({ uses: 'api', serviceProblem: '' })).toBeNull()
+    expect(transcribeProblem({ uses: 'api', serviceProblem: 'No model' })).toBe('service')
   })
 })

@@ -45,7 +45,7 @@
           <span class="min-w-12 text-right">{busy ? progressLabel(r.job!) : fmtDuration(r.duration_secs)}</span>
         </span>
       </button>
-      <!-- Not while it is being transcribed: the transcriber has the file open. -->
+      <!-- Not while it is being transcribed: the job has the file open. -->
       {#if !busy}
         <button
           class="icon-btn absolute top-1 right-1 size-[30px] opacity-0 group-hover:opacity-100 hover:enabled:text-danger focus-visible:bg-panel-2 focus-visible:opacity-100"

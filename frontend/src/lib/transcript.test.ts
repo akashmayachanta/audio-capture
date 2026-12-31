@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { parseTranscript, transcriptMeta, visibleSegments } from './transcript'
 
-// Same layout as backend/transcriber/app/markdown.py `to_markdown`.
+// Same layout as backend/recorder/src/speech_api.rs `to_markdown_with`.
 const SAMPLE = [
   '# Transcript: 2026-11-13 11:15 · Chrome',
   '',
@@ -9,7 +9,7 @@ const SAMPLE = [
   '- **Date:** 2026-11-13 11:15',
   '- **Apps:** Chrome',
   '- **Duration:** 1:02:05',
-  '- **Transcribed with:** Cactus Whistle on CPU, 6.1x real time',
+  '- **Transcribed with:** TinyASR on this PC, 6.1x real time',
   '',
   '---',
   '',
@@ -61,11 +61,11 @@ describe('parseTranscript', () => {
 describe('transcriptMeta', () => {
   it('shows duration, how long it took, then the engine', () => {
     const t = parseTranscript(SAMPLE + '\n- **Transcription time:** 2:15')
-    expect(transcriptMeta(t)).toBe('Duration 1:02:05 · Took 2:15 · Cactus Whistle on CPU, 6.1x real time')
+    expect(transcriptMeta(t)).toBe('Duration 1:02:05 · Took 2:15 · TinyASR on this PC, 6.1x real time')
   })
 
   it('leaves out what an older transcript does not have', () => {
-    expect(transcriptMeta(parseTranscript(SAMPLE))).toBe('Duration 1:02:05 · Cactus Whistle on CPU, 6.1x real time')
+    expect(transcriptMeta(parseTranscript(SAMPLE))).toBe('Duration 1:02:05 · TinyASR on this PC, 6.1x real time')
     expect(transcriptMeta(parseTranscript(''))).toBe('')
   })
 })

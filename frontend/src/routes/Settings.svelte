@@ -5,15 +5,15 @@
   import Icon from '../components/Icon.svelte'
   import Segmented from '../components/Segmented.svelte'
   import PromptSettings from '../components/PromptSettings.svelte'
-  import ServiceButton from '../components/ServiceButton.svelte'
   import Toggle from '../components/Toggle.svelte'
-  import { local, transcriber, type CaptureMode, type Config, type Connection, type DictationSource, type Device, type MicReady, type PasteMode } from '../lib/api'
+  import { local, type CaptureMode, type Config, type Connection, type DictationSource, type Device, type MicReady, type Models, type PasteMode } from '../lib/api'
   import { joinTriggerApps, splitTriggerApps, type KnownApp } from '../lib/apps'
   import { rebase } from '../lib/config'
   import { addService, choices, duplicateService, LOCAL, PRESETS, problem, summaryAfterAdd, usedBy } from '../lib/connections'
   import { keyOptions } from '../lib/keys'
+  import { languageOptions, languageState } from '../lib/languages'
+  import { MAX_WORDS, parseWords, wordsNote } from '../lib/words'
   import { clampInt } from '../lib/numbers'
-  import type { createTranscriber } from '../lib/transcriber.svelte'
 
   import MicTest from '../components/MicTest.svelte'
   import ServiceCard from '../components/ServiceCard.svelte'
@@ -21,11 +21,7 @@
   import type { Theme } from '../lib/theme'
   import type { ComponentProps } from 'svelte'
 
-  let {
-    tx,
-    active = true,
-    theme = $bindable(),
-  }: { tx: ReturnType<typeof createTranscriber>; active?: boolean; theme: Theme } = $props()
+  let { active = true, theme = $bindable() }: { active?: boolean; theme: Theme } = $props()
 
   const ICONS: Record<Tab, ComponentProps<typeof Icon>['name']> = {
     recording: 'record',
@@ -54,13 +50,14 @@
   let knownApps: string[] = []
   let known = $state<KnownApp[]>([])
   let custom = $state('')
+  /** The Custom words box as typed; `candidate` holds it as a list. */
+  let words = $state('')
   let mics = $state<Device[]>([])
   let speakers = $state<Device[]>([])
   let loadError = $state('')
   let saveError = $state('')
   let saving = $state(false)
   let justSaved = $state(false)
-  let modelError = $state('')
   let picking = $state(false)
   type DictationKey = 'hold_key' | 'toggle_key'
   let detecting = $state<DictationKey | ''>('')
@@ -70,6 +67,7 @@
     saved = structuredClone(c)
     form = structuredClone(c)
     ;({ known, custom } = splitTriggerApps(c.trigger_apps, knownApps))
+    words = c.transcription.words.join('\n')
   }
 
   onMount(async () => {
@@ -99,6 +97,8 @@
     saved = fresh
     form = merged
     ;({ known, custom } = splitTriggerApps(merged.trigger_apps, knownApps))
+    // Not while typing: an unfinished line would lose its spaces.
+    if (parseWords(words).join('\n') !== merged.transcription.words.join('\n')) words = merged.transcription.words.join('\n')
   }
 
   onMount(() => {
@@ -122,11 +122,31 @@
     wasActive = active
   })
 
+  let models = $state<Models>({ languages: [], download: null })
+  let modelError = $state('')
+  const language = $derived(form ? languageState(models.languages, models.download, form.transcription.language) : null)
+
+  async function loadModels(ask: () => Promise<Models> = local.models) {
+    try {
+      models = await ask()
+      modelError = ''
+    } catch (e) {
+      modelError = (e as Error).message
+    }
+  }
+  onMount(() => void loadModels())
+  $effect(() => {
+    if (!models.download?.running) return
+    const timer = setInterval(() => void loadModels(), 500)
+    return () => clearInterval(timer)
+  })
+
   const candidate = $derived(
     form
       ? {
           ...form,
           trigger_apps: joinTriggerApps(known, custom),
+          transcription: { ...form.transcription, words: parseWords(words) },
           // Same ranges as config.rs `sanitized()`; out-of-range input would otherwise be a 400.
           bitrate_kbps: clampInt(form.bitrate_kbps, 6, 128),
           release_grace_secs: clampInt(form.release_grace_secs, 1, 600),
@@ -227,21 +247,7 @@
     detecting = ''
   }
 
-  async function loadModel(id: string) {
-    modelError = ''
-    try {
-      await transcriber.load(id)
-      await tx.poll()
-    } catch (e) {
-      modelError = (e as Error).message
-    }
-  }
-
   const missing = (id: string, list: Device[]) => id !== '' && !list.some((d) => d.id === id)
-  const t = $derived(tx.current)
-  // Loading another model frees the one a running transcription is using.
-  const jobsRunning = $derived((t.state?.jobs ?? []).some((j) => j.state === 'queued' || j.state === 'running'))
-
   const DICTATION_KEYS: { field: DictationKey; label: string; help: string }[] = [
     { field: 'hold_key', label: 'Hold to talk', help: 'Hold, speak, release to paste.' },
     { field: 'toggle_key', label: 'Double-tap for hands-free', help: 'Double-tap to start, again to paste.' },
@@ -447,8 +453,9 @@
                   <Segmented label="Paste the text" bind:value={form.dictation.paste_mode} options={PASTE_MODES} />
                 </Field>
                 <div class="text-[12.5px] text-muted">
-                  This PC needs the transcriber with a model loaded (see <a href="#/settings/transcription" class="text-accent no-underline hover:underline">Transcription</a>). If
-                  it is not running, the first dictation starts it.
+                  Nothing is sent anywhere. What you say shows above the waveform and corrects itself until the sentence is
+                  finished. The language and your custom words are in
+                  <a href="#/settings/transcription" class="text-accent no-underline hover:underline">Transcription</a>.
                 </div>
               {/if}
               <div class="text-[12.5px] text-muted">
@@ -475,6 +482,7 @@
               </Field>
             </Card>
 
+            {#if form.dictation.service !== LOCAL}
             <Card title="Fine-tuning" description="Try changes with the microphone test below.">
               <Field label="Shortest phrase" help="A pause sends the phrase only once it is this long. 0 = every pause; 2 s pauses always send.">
                 <input class="input w-20" type="number" min="0" max="14" bind:value={form.dictation.min_phrase_secs} />
@@ -485,16 +493,17 @@
                 <span class="w-9 text-muted">dB</span>
               </Field>
             </Card>
+            {/if}
 
             {#if form.dictation.source === 'mic'}
-              <MicTest device={form.mic_device} margin={clampInt(form.dictation.noise_margin_db, 3, 30)} {active} />
+              <MicTest device={form.mic_device} margin={clampInt(form.dictation.noise_margin_db, 3, 30)} phrases={form.dictation.service !== LOCAL} {active} />
             {/if}
           </div>
         {/if}
 
         {#if form && tab === 'transcription'}
           <Card title="Service">
-            <Field label="Transcribe with" help="This PC uses the transcriber below.">
+            <Field label="Transcribe with" help="This PC works offline; nothing is sent anywhere.">
               <select class="input w-60" bind:value={form.transcription.service}>
                 {#each choices(form.connections, 'recordings', form.transcription.service) as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
               </select>
@@ -508,54 +517,42 @@
           </Card>
         {/if}
 
-        {#if tab === 'transcription'}
-          <Card title="Transcriber on this PC" description="A separate program that keeps one model in memory.">
-            {#snippet aside()}
-              <div class="flex flex-none items-center gap-2.5">
-                <span class={['flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium', t.online ? 'bg-ok/12 text-ok' : 'bg-panel-2 text-muted']}
-                  ><span class={['size-1.5 rounded-full', t.online ? 'bg-ok' : 'bg-faint']}></span>{t.online ? 'Online' : 'Offline'}</span
-                >
-                <ServiceButton {tx} small />
-              </div>
-            {/snippet}
-            {#if tx.service.failure}
-              <div class="hint rounded-none"><Icon name="alert" size={16} /> <span class="whitespace-pre-wrap">{tx.service.failure}</span></div>
-            {/if}
-            {#if !t.online}
-              <div class="text-[12.5px] text-muted">
-                {tx.service.phase === 'starting'
-                  ? 'Starting the transcriber… The first start sets up its Python environment and can take a few minutes.'
-                  : 'Start the transcriber to load models and transcribe. Existing transcripts open without it. It keeps running after this window closes.'}
-              </div>
-            {/if}
-            {#if modelError}
-              <div class="hint rounded-none"><Icon name="alert" size={16} /> {modelError}</div>
-            {/if}
-            {#each t.state?.models ?? [] as m (m.id)}
-              {@const e = t.state!.engine}
-              <div class="flex items-center gap-4">
-                <div class="min-w-0 flex-1">
-                  <div class="flex items-center gap-2 font-medium">
-                    {m.label}
-                    {#if e.loading === m.id}
-                      <span class="rounded-full bg-warn-soft px-2 py-0.5 text-[11.5px] text-warn">Loading…</span>
-                    {:else if e.active === m.id && e.loaded === m.id}
-                      <span class="rounded-full bg-ok/12 px-2 py-0.5 text-[11.5px] text-ok">Loaded</span>
-                    {:else if e.active === m.id && e.error}
-                      <span class="rounded-full bg-danger/12 px-2 py-0.5 text-[11.5px] text-danger" title={e.error}>Failed</span>
-                    {/if}
-                  </div>
-                  <p class="mt-0.5 text-[12.5px] text-muted">{m.description}</p>
-                  {#if e.active === m.id && e.error}<p class="mt-1 text-[12.5px] text-danger">{e.error}</p>{/if}
-                </div>
+        {#if form && tab === 'transcription'}
+          <Card title="This PC" description="Built into AudCap (TinyASR). Used for recordings and for dictation.">
+            <Field label="Language" help="The language spoken. Auto detects English, Hindi or Telugu, once per dictation and once per side of a recording. A download comes from Hugging Face, once; after that it works offline.">
+              <select class="input w-60" bind:value={form.transcription.language}>
+                {#each languageOptions(models.languages, form.transcription.language) as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
+              </select>
+              {#if language?.is === 'downloading'}
+                <span class="basis-full text-right text-[12.5px] text-muted">Downloading… {language.percent}%</span>
+              {:else if language?.is === 'missing'}
                 <button
-                  class="btn btn-sm"
-                  disabled={!t.online || !!e.loading || e.loaded === m.id || jobsRunning}
-                  title={jobsRunning ? 'Wait for the running transcription to finish' : undefined}
-                  onclick={() => loadModel(m.id)}>Load</button
+                  class="btn"
+                  disabled={language.busy}
+                  onclick={() => form && void loadModels(() => local.downloadModel(form!.transcription.language.toLowerCase()))}
                 >
-              </div>
-            {/each}
+                  Download ({language.mb} MB)
+                </button>
+                <span class={['basis-full text-right text-[12.5px]', language.error ? 'text-danger' : 'text-muted']}>
+                  {language.error || (language.busy ? 'Another language is downloading.' : 'Download it before you dictate or transcribe in this language.')}
+                </span>
+              {/if}
+              {#if modelError}<span class="basis-full text-right text-[12.5px] text-danger">{modelError}</span>{/if}
+            </Field>
+            <Field
+              stack
+              label="Custom words"
+              help="Names, products and terms it should listen for, spelled the way you want them written. One per line. Add only words it gets wrong."
+            >
+              <textarea
+                class="input h-36 w-full resize-y leading-relaxed"
+                aria-label="Custom words"
+                spellcheck="false"
+                placeholder={'Priyanka\nPostgreSQL\npull request'}
+                bind:value={words}
+              ></textarea>
+              <span class={['text-[12.5px]', parseWords(words).length > MAX_WORDS ? 'text-danger' : 'text-muted']}>{wordsNote(parseWords(words))}</span>
+            </Field>
           </Card>
         {/if}
 

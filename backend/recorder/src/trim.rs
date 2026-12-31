@@ -142,7 +142,7 @@ fn line_time(line: &str) -> Option<(u64, &str)> {
     Some((h.parse::<u64>().ok()? * 3600 + m.parse::<u64>().ok()? * 60 + s.parse::<u64>().ok()?, after))
 }
 
-/// Like the transcriber's `markdown.duration`: `m:ss`, or `h:mm:ss` from an hour up.
+/// As in the transcript header: `m:ss`, or `h:mm:ss` from an hour up.
 fn fmt_duration(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }

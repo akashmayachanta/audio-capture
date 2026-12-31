@@ -4,20 +4,18 @@
   import Menu from '../components/Menu.svelte'
   import Player from '../components/Player.svelte'
   import RecordingList from '../components/RecordingList.svelte'
-  import ServiceButton from '../components/ServiceButton.svelte'
   import SummaryView from '../components/SummaryView.svelte'
   import TranscriptView from '../components/TranscriptView.svelte'
   import TrimBar from '../components/TrimBar.svelte'
   import Waveform from '../components/Waveform.svelte'
   import type { TrimRange, TrimTarget } from '../lib/trim'
-  import { local, transcriber } from '../lib/api'
+  import { local } from '../lib/api'
   import { recordingsRoute, summaryProblem } from '../lib/connections'
   import { dayLabel, longDate } from '../lib/format'
   import type { Listen } from '../lib/listen'
-  import { isBusy, mergeRecordings, note, playerAction, progressLabel, sameFolder, transcribeProblem, type Job, type LocalRecording, type Row } from '../lib/recordings'
-  import type { createTranscriber } from '../lib/transcriber.svelte'
+  import { isBusy, mergeRecordings, note, playerAction, progressLabel, transcribeProblem, type Job, type LocalRecording, type Row } from '../lib/recordings'
 
-  let { tx, active = true }: { tx: ReturnType<typeof createTranscriber>; active?: boolean } = $props()
+  let { active = true }: { active?: boolean } = $props()
 
   let recordings = $state<LocalRecording[]>([])
   let outputDir = $state('')
@@ -37,14 +35,14 @@
   let trimTarget = $state<TrimTarget>('both')
   let versions = $state<Record<string, number>>({})
 
-  // Speech-server jobs run in the tray. Which service Transcribe uses is set in
+  // Transcriptions run in the tray. Which service Transcribe uses is set in
   // Settings → Transcription and read from the config here (not from the tray, whose
   // web server may be off); `uses` is null until the config is read.
-  let apiJobs = $state<Job[]>([])
-  let apiError = $state('')
-  let apiProblem = $state('')
+  let jobs = $state<Job[]>([])
+  let trayError = $state('')
+  let serviceProblem = $state('')
   let uses = $state<'local' | 'api' | null>(null)
-  let apiActive = new Set<number>()
+  let activeJobs = new Set<number>()
   let view = $state<'transcript' | 'summary'>('transcript')
   let noSummary = $state('')
   let listen = $state<Listen>('all')
@@ -53,21 +51,21 @@
   async function pollSpeech() {
     try {
       const r = await local.speechJobs()
-      apiJobs = r.jobs
-      apiError = ''
+      jobs = r.jobs
+      trayError = ''
     } catch (e) {
-      apiError = (e as Error).message
+      trayError = (e as Error).message
     }
-    const now = new Set(apiJobs.filter((j) => j.state === 'queued' || j.state === 'running').map((j) => j.id))
-    const finished = [...apiActive].some((id) => !now.has(id))
-    apiActive = now
+    const now = new Set(jobs.filter((j) => j.state === 'queued' || j.state === 'running').map((j) => j.id))
+    const finished = [...activeJobs].some((id) => !now.has(id))
+    activeJobs = now
     if (finished) void refresh()
   }
 
   async function readService() {
     try {
       const { config } = await local.getConfig()
-      ;({ uses, problem: apiProblem } = recordingsRoute(config))
+      ;({ uses, problem: serviceProblem } = recordingsRoute(config))
       noSummary = summaryProblem(config)
     } catch (e) {
       loadError = (e as Error).message
@@ -94,7 +92,7 @@
     let speechTimer: ReturnType<typeof setTimeout>
     const loopSpeech = async () => {
       if (active && document.visibilityState === 'visible') await pollSpeech()
-      speechTimer = setTimeout(loopSpeech, apiActive.size ? 2000 : 5000)
+      speechTimer = setTimeout(loopSpeech, activeJobs.size ? 2000 : 5000)
     }
     speechTimer = setTimeout(loopSpeech, 2000)
     const onFocus = () => void refresh()
@@ -110,7 +108,7 @@
     }
   })
 
-  // Back from Settings: the recordings folder or the speech API may have changed.
+  // Back from Settings: the recordings folder or the service may have changed.
   let wasActive = true // onMount does the first load
   $effect(() => {
     if (active && !wasActive) {
@@ -120,24 +118,14 @@
     wasActive = active
   })
 
-  // A transcription finished: its .md is on disk now.
-  $effect(() => {
-    if (tx.current.finishedJobIds.length) void refresh()
-  })
-
-  const t = $derived(tx.current)
-  const rows = $derived(mergeRecordings(recordings, [...(t.online ? (t.state?.jobs ?? []) : []), ...apiJobs]))
+  const rows = $derived(mergeRecordings(recordings, jobs))
   const rec = $derived(rows.find((r) => r.id === selected) ?? null)
   const busy = $derived(!!rec && isBusy(rec))
   const failed = $derived(rec?.job?.state === 'error' ? rec.job.error || 'unknown error' : '')
-  const folderMismatch = $derived(!!(t.online && t.state && outputDir && !sameFolder(t.state.recordings_dir, outputDir)))
-  const blocked = $derived(transcribeProblem({ uses, online: t.online, folderMismatch, modelReady: !!t.state?.engine.active, serviceProblem: apiProblem }))
+  const blocked = $derived(transcribeProblem({ uses, serviceProblem }))
   const BLOCKED = {
     loading: 'Reading the settings…',
     service: 'Set up the service in Settings → Transcription',
-    offline: 'The transcriber on this PC is not running',
-    folder: 'The transcriber reads another folder than AudCap saves to',
-    model: 'No transcription model is loaded',
   }
 
   function select(id: string) {
@@ -150,19 +138,15 @@
 
   function transcribe(id: string) {
     return act(async () => {
-      if (uses === 'api') {
-        await local.speechTranscribe(id)
-        await pollSpeech()
-      } else await transcriber.transcribe(id)
+      await local.speechTranscribe(id)
+      await pollSpeech()
     })
   }
 
   function cancel(job: Job) {
     return act(async () => {
-      if (job.source === 'api') {
-        await local.speechCancel(job.id)
-        await pollSpeech()
-      } else await transcriber.cancel(job.id)
+      await local.speechCancel(job.id)
+      await pollSpeech()
     })
   }
 
@@ -170,7 +154,6 @@
     actionError = ''
     try {
       await f()
-      await tx.poll()
     } catch (e) {
       actionError = (e as Error).message
     }
@@ -236,26 +219,8 @@
   {#if blocked === 'service'}
     <div class="hint">
       <Icon name="alert" size={16} />
-      <span><a href="#/settings/transcription">Set up the service in Settings → Transcription.</a><br />{apiProblem}</span>
+      <span><a href="#/settings/transcription">Set up the service in Settings → Transcription.</a><br />{serviceProblem}</span>
     </div>
-  {:else if blocked === 'offline'}
-    <div class="hint hint-neutral items-center">
-      <span class="flex-1">{tx.service.phase === 'starting' ? 'Starting the transcriber…' : 'The transcriber on this PC is not running.'}</span>
-      <ServiceButton {tx} small />
-    </div>
-    {#if tx.service.failure}
-      <div class="hint"><Icon name="alert" size={16} /> <span class="whitespace-pre-wrap">{tx.service.failure}</span></div>
-    {/if}
-  {:else if blocked === 'folder'}
-    <div class="hint">
-      <Icon name="alert" size={16} />
-      <span
-        >The transcriber reads <code class="font-mono text-[11.5px] break-all">{t.state?.recordings_dir}</code> but AudCap saves to
-        <code class="font-mono text-[11.5px] break-all">{outputDir}</code>. Point both at the same folder to transcribe.</span
-      >
-    </div>
-  {:else if blocked === 'model'}
-    <div class="hint hint-neutral"><span><a href="#/settings/transcription">Load a transcription model in Settings</a> to transcribe.</span></div>
   {/if}
 {/snippet}
 
@@ -295,8 +260,8 @@
         {#if actionError}
           <div class="hint mb-4"><Icon name="alert" size={16} /> <span>{actionError}</span></div>
         {/if}
-        {#if apiError && uses === 'api'}
-          <div class="hint mb-4"><Icon name="alert" size={16} /> <span>{apiError}</span></div>
+        {#if trayError}
+          <div class="hint mb-4"><Icon name="alert" size={16} /> <span>{trayError}</span></div>
         {/if}
         {#if rec}
           <header class="flex items-start justify-between gap-4">

@@ -7,7 +7,8 @@
   import { local, type MicView } from '../lib/api'
   import { levelDb, levelPct } from '../lib/meter'
 
-  let { device, margin, active = true }: { device: string; margin: number; active?: boolean } = $props()
+  // `phrases`: the service gets phrases cut here; This PC finds the pauses itself.
+  let { device, margin, phrases = true, active = true }: { device: string; margin: number; phrases?: boolean; active?: boolean } = $props()
 
   let running = $state(false)
   let view = $state<MicView | null>(null)
@@ -109,17 +110,17 @@
         <span class="flex items-center gap-1.5"
           ><span class="inline-block h-3 w-0.5 bg-accent"></span>Threshold <span class="font-mono text-fg">{db(v?.threshold)}</span></span
         >
-        <span
+        {#if phrases}<span
           >Phrases <span class="font-mono text-fg">{v?.phrases ?? 0}</span>{#if v?.last_phrase_secs != null}
             · last {v.last_phrase_secs.toFixed(1)} s{/if}</span
-        >
+        >{/if}
       </div>
-      <div class="hint hint-neutral">
+      {#if phrases}<div class="hint hint-neutral">
         <span
           >The threshold is the room's noise floor plus the speech margin. If noise turns the bar green, raise the margin; if
           quiet words stay grey, lower it. A phrase ends after 0.6 s of silence.</span
         >
-      </div>
+      </div>{/if}
     </div>
   {:else if !error}
     <p class="m-0 text-[12.5px] text-muted">Press Start test, then talk.</p>

@@ -14,10 +14,9 @@ const base: Config = {
   min_duration_secs: 30,
   hotkeys: { start_stop: 'ctrl+alt+R', pause: 'ctrl+alt+P', split: 'ctrl+alt+S', marker: 'ctrl+alt+M', dictation: 'ctrl+alt+D' },
   start_with_windows: false,
-  transcriber_dir: '',
   web_port: 8766,
   connections: [],
-  transcription: { service: 'local' },
+  transcription: { service: 'local', language: 'en', words: [] },
   summary: { service: '' },
   dictation: { enabled: true, hold_key: 'RightAlt', toggle_key: 'RightAlt', keep_audio: true, max_secs: 300, paste_mode: 'live', service: 'local', noise_margin_db: 10, api_phrases: true, mic_ready: 'off', min_phrase_secs: 0, source: 'mic' },
 }

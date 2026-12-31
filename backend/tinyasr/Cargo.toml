@@ -1,0 +1,12 @@
+[package]
+name = "tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Copy of github.com/dkaraush/tinyasr, see VENDORED.md"
+publish = false
+
+[features]
+default = ["std"]
+std = []
+c-api = []

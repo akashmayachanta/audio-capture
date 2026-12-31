@@ -50,7 +50,6 @@ pub fn is_app_url(url: &str) -> bool {
 
 struct WindowHost {
     config_path: PathBuf,
-    transcriber: crate::transcriber::Launcher,
     /// Held while the folder dialog is open, so a second Browse doesn't open a second dialog.
     picking: Mutex<()>,
     /// Held while Detect waits for a key, so two requests don't race for the same press.
@@ -87,18 +86,6 @@ impl Host for WindowHost {
         if let Err(e) = std::process::Command::new("explorer").arg(dir).spawn() {
             tracing::warn!("open folder: {e}");
         }
-    }
-
-    fn exe_path(&self) -> PathBuf {
-        std::env::current_exe().unwrap_or_default()
-    }
-
-    fn start_transcriber(&self, dir: &Path) -> Result<(), String> {
-        self.transcriber.start(dir, None)
-    }
-
-    fn transcriber_status(&self) -> crate::transcriber::LaunchStatus {
-        self.transcriber.status()
     }
 
     fn detect_key(&self, timeout: std::time::Duration) -> Option<(String, String)> {
@@ -169,8 +156,7 @@ fn open(config_path: PathBuf, page: Page) -> Result<()> {
         .build(&event_loop)
         .context("create window")?;
 
-    let log = crate::config::app_dir().join("logs").join("transcriber.log");
-    let host = Arc::new(WindowHost { config_path, transcriber: crate::transcriber::Launcher::new(log), picking: Mutex::new(()), detecting: Mutex::new(()), mic_test: Mutex::new(None) });
+    let host = Arc::new(WindowHost { config_path, picking: Mutex::new(()), detecting: Mutex::new(()), mic_test: Mutex::new(None) });
     let fragment = match page {
         Page::Recordings => "#/recordings",
         Page::Settings => "#/settings",
@@ -247,6 +233,6 @@ mod tests {
         assert!(!is_app_url("file:///C:/Users/me/Documents/a.opus"));
         assert!(!is_app_url("https://example.com/"));
         assert!(!is_app_url("http://audcap.localhost.example.com/"));
-        assert!(!is_app_url("http://127.0.0.1:8765/api/state"));
+        assert!(!is_app_url("http://127.0.0.1:8766/api/recordings"));
     }
 }

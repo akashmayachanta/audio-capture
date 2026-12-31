@@ -1,9 +1,7 @@
-// Two backends: audcap.exe (same origin, always there) and the optional
-// transcriber API on localhost.
+// The window's API: audcap.exe, same origin.
 
 import type { Job, LocalRecording } from './recordings'
 import type { Prompt } from './prompts'
-import type { Launch } from './service'
 import type { Peaks } from './waveform'
 
 export type CaptureMode = 'both' | 'mic' | 'system'
@@ -47,13 +45,13 @@ export type Config = {
   min_duration_secs: number
   hotkeys: { start_stop: string; pause: string; split: string; marker: string; dictation: string }
   start_with_windows: boolean
-  transcriber_dir: string
   /** Loopback port of the recordings API for other local apps; 0 = off. Not edited in Settings. */
   web_port: number
   /** Speech services; Dictation and Transcription pick one by id (or `local`). */
   connections: Connection[]
-  /** What Transcribe on the Recordings page uses: `local` or an http connection id. */
-  transcription: { service: string }
+  /** What Transcribe on the Recordings page uses: `local` or an http connection id. `language`: the one spoken, on this PC. */
+  /** `language` and `words` (names and terms to listen for) are for this PC, dictation too. */
+  transcription: { service: string; language: string; words: string[] }
   /** What Summarize uses: an llm connection id; empty = none. */
   summary: { service: string }
   dictation: {
@@ -64,7 +62,7 @@ export type Config = {
     max_secs: number
     /** live = hands-free pastes each phrase as it is transcribed; end = everything when the dictation ends. */
     paste_mode: PasteMode
-    /** `local` (the transcriber on this PC) or a connection id. */
+    /** `local` (this PC) or a connection id. */
     service: string
     /** Speech must be this many dB above the room's noise floor (3–30). */
     noise_margin_db: number
@@ -92,16 +90,6 @@ export type MicView = {
 
 export type ConfigResponse = { config: Config; known_apps: string[] }
 export type Device = { id: string; name: string }
-
-export type Model = { id: string; label: string; description: string }
-export type Engine = {
-  active: string | null
-  loaded: string | null
-  loading: string | null
-  error: string
-  load_secs: number | null
-  device: string
-}
 
 export class ApiError extends Error {
   constructor(
@@ -132,6 +120,11 @@ const send = (method: string, body?: unknown): RequestInit => ({
   headers: { 'Content-Type': 'application/json' },
   body: body === undefined ? undefined : JSON.stringify(body),
 })
+
+/** A language This PC can recognize; `mb` = the size of its download. */
+export type Language = { code: string; label: string; installed: boolean; mb: number }
+export type ModelDownload = { language: string; running: boolean; progress: number; error: string }
+export type Models = { languages: Language[]; download: ModelDownload | null }
 
 export const local = {
   getConfig: () => call<ConfigResponse>('/api/config'),
@@ -184,13 +177,10 @@ export const local = {
   deleteRecording: (id: string) => call<object>(`/api/recording?id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
   openFolder: (id?: string) => call<object>('/api/open-folder', send('POST', { id: id ?? null })),
   pickFolder: () => call<{ path: string | null }>('/api/pick-folder', send('POST', {})),
-  /** Starts `uv run python -m app` in the transcriber folder (hidden; it outlives the window). */
-  startTranscriber: () => call<{ dir: string }>('/api/transcriber/start', send('POST', {})),
-  transcriberLaunch: () => call<Launch>('/api/transcriber'),
   /** Tries a service as given (saved or not); `text` is the line to show. */
   speechTest: (c: Connection) => call<{ ok: boolean; message: string; latency_ms: number; text: string }>('/api/speech/test', send('POST', c)),
   /**
-   * Speech-API jobs (they run in the tray, which this window asks). `uses`/`name`/`problem`:
+   * Transcription jobs (they run in the tray, which this window asks). `uses`/`name`/`problem`:
    * what Transcribe does, from Settings → Transcription.
    */
   speechJobs: () =>
@@ -199,6 +189,9 @@ export const local = {
   speechCancel: (jobId: number) => call<{ cancelled: boolean }>('/api/speech/cancel', send('POST', { job_id: jobId })),
   /** Waits up to 5 s for a key press; null when none came (or Esc was pressed). */
   /** Settings' mic test (window only): replaces a running one. It stops when not polled for 5 s. */
+  /** Languages for This PC, and the download of one. */
+  models: () => call<Models>('/api/models'),
+  downloadModel: (language: string) => call<Models>('/api/models', send('POST', { language })),
   micTestStart: (device: string, noise_margin_db: number) => call<{ ok: boolean }>('/api/mic-test', send('POST', { device, noise_margin_db })),
   micTest: () => call<{ test: MicView | null }>('/api/mic-test'),
   micTestStop: () => call<{ ok: boolean }>('/api/mic-test', { method: 'DELETE' }),
@@ -207,20 +200,3 @@ export const local = {
 
 /** `version` changes the URL after the file was rewritten (a trim), so the player reloads it. */
 export const audioUrl = (id: string, version = 0) => `/api/audio?id=${encodeURIComponent(id)}${version ? `&v=${version}` : ''}`
-
-export const TRANSCRIBER = 'http://127.0.0.1:8765'
-
-export type TranscriberState = {
-  recordings_dir: string
-  models: Model[]
-  engine: Engine
-  jobs: Job[]
-}
-
-export const transcriber = {
-  state: () => call<TranscriberState>(`${TRANSCRIBER}/api/state`, { signal: AbortSignal.timeout(3000) }),
-  load: (model: string) => call<Engine>(`${TRANSCRIBER}/api/load`, send('POST', { model })),
-  transcribe: (id: string) => call<Job>(`${TRANSCRIBER}/api/transcribe`, send('POST', { id })),
-  shutdown: () => call<{ stopping: boolean }>(`${TRANSCRIBER}/api/shutdown`, send('POST', {})),
-  cancel: (jobId: number) => call<{ cancelled: boolean }>(`${TRANSCRIBER}/api/cancel`, send('POST', { job_id: jobId })),
-}

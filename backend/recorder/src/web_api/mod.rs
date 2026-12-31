@@ -14,32 +14,27 @@ use serde_json::json;
 
 use crate::audio::device::DeviceInfo;
 use crate::config::{Config, KNOWN_APPS};
+use crate::speech_api::Target;
 use crate::connections::{recordings_route, speech_connection, summary_connection, Connection, Kind, RecordingsRoute};
-pub use crate::transcriber::LaunchStatus;
 
-/// What the API needs from the window process (devices, dialogs, Explorer,
-/// starting the transcriber).
+/// What the API needs from the window process (devices, dialogs, Explorer).
 pub trait Host {
     fn config_path(&self) -> PathBuf;
     /// (microphones, speakers)
     fn devices(&self) -> (Vec<DeviceInfo>, Vec<DeviceInfo>);
     fn pick_folder(&self, start: &Path) -> Option<PathBuf>;
     fn open_folder(&self, dir: &Path);
-    fn exe_path(&self) -> PathBuf;
-    /// Starts `uv run python -m app` in `dir`.
-    fn start_transcriber(&self, dir: &Path) -> Result<(), String>;
-    fn transcriber_status(&self) -> LaunchStatus;
     /// Waits for the next key press: (`KeyId` name, display name). `None` when
     /// nothing was pressed in time.
     fn detect_key(&self, timeout: Duration) -> Option<(String, String)>;
-    /// The speech-API job queue, when it lives in this process (the tray).
+    /// The transcription job queue, when it lives in this process (the tray).
     fn speech_jobs(&self) -> Option<&crate::speech_api::Jobs> {
         None
     }
     /// Answers a `/api/speech/*` job request elsewhere (the window: the tray's
     /// loopback server), when `speech_jobs` is `None`.
     fn forward_speech(&self, _req: &Request<Vec<u8>>) -> Resp {
-        error(StatusCode::SERVICE_UNAVAILABLE, "speech-API jobs are not available here")
+        error(StatusCode::SERVICE_UNAVAILABLE, "transcription jobs are not available here")
     }
     /// Settings' mic test (the window only): opens `device` (`None` = default),
     /// replacing a running test.
@@ -108,21 +103,6 @@ pub fn handle(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
             let picked = host.pick_folder(&output_dir(host));
             ok_json(json!({ "path": picked }))
         }),
-        "transcriber" => only(Method::GET, &|| {
-            let mut v = serde_json::to_value(host.transcriber_status()).unwrap();
-            v["dir"] = json!(transcriber_dir(host));
-            ok_json(v)
-        }),
-        "transcriber/start" => only(Method::POST, &|| match transcriber_dir(host) {
-            None => error(
-                StatusCode::NOT_FOUND,
-                "The transcriber folder was not found next to audcap.exe. Set transcriber_dir in config.toml.",
-            ),
-            Some(dir) => match host.start_transcriber(&dir) {
-                Ok(()) => ok_json(json!({ "dir": dir })),
-                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
-            },
-        }),
         "speech/settings" => match *m {
             Method::GET => speech_settings(&Config::load_or_create(&host.config_path())),
             Method::PUT => put_speech_settings(host, req.body()),
@@ -142,6 +122,17 @@ pub fn handle(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
                 None => host.forward_speech(req),
             }
         }
+        "models" => match *m {
+            Method::GET => models(),
+            Method::POST => {
+                let language = serde_json::from_slice::<serde_json::Value>(req.body()).ok().and_then(|b| Some(b["language"].as_str()?.to_string()));
+                match crate::speech_models::start(&language.unwrap_or_default()) {
+                    Ok(()) => models(),
+                    Err(e) => error(StatusCode::BAD_REQUEST, &e),
+                }
+            }
+            _ => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        },
         "mic-test" => match *m {
             Method::GET => ok_json(json!({ "test": host.mic_test_view() })),
             Method::POST => {
@@ -173,11 +164,6 @@ pub fn handle(host: &dyn Host, req: &Request<Vec<u8>>) -> Resp {
         }),
         _ => not_found(),
     }
-}
-
-fn transcriber_dir(host: &dyn Host) -> Option<PathBuf> {
-    let c = Config::load_or_create(&host.config_path());
-    crate::transcriber::find_dir(&c.transcriber_dir, &host.exe_path())
 }
 
 fn output_dir(host: &dyn Host) -> PathBuf {
@@ -268,7 +254,20 @@ fn put_speech_settings(host: &dyn Host, body: &[u8]) -> Resp {
     }
 }
 
-/// `speech/jobs` -> `{jobs, configured, model}`; `speech/transcribe` `{id}` -> the job;
+/// `models` -> `{languages, download}`: the languages for this PC and the download in progress (or the last one).
+fn models() -> Resp {
+    ok_json(json!({ "languages": crate::speech_models::languages(&crate::local_stt::models_dir()), "download": crate::speech_models::current() }))
+}
+
+/// What Settings → Transcription picks.
+fn transcribe_target(c: &Config) -> Result<Target, String> {
+    match recordings_route(&c.connections, &c.transcription.service)? {
+        RecordingsRoute::Local => Ok(Target::Local(c.transcription.clone())),
+        RecordingsRoute::Api(x) => x.problem().map_or(Ok(Target::Api(x.speech_api())), Err),
+    }
+}
+
+/// `speech/jobs` -> `{jobs, configured, model, uses, name, problem}`; `speech/transcribe` `{id}` -> the job;
 /// `speech/cancel` `{job_id}` -> `{cancelled}`.
 fn speech_jobs(host: &dyn Host, jobs: &crate::speech_api::Jobs, route: &str, body: &[u8]) -> Resp {
     #[derive(Deserialize)]
@@ -283,8 +282,8 @@ fn speech_jobs(host: &dyn Host, jobs: &crate::speech_api::Jobs, route: &str, bod
     let conn = speech_connection(&c.connections, &c.transcription.service);
     match route {
         "speech/jobs" => {
-            // `configured`/`model`: the server `/api/speech/transcribe` uses (daily-driver);
-            // `uses`/`name`/`problem`: what Transcribe on the Recordings page does.
+            // `uses`/`name`/`problem`: what `speech/transcribe` does;
+            // `configured`/`model`: the server `speech/settings` is about (daily-driver).
             let (uses, name, problem) = match recordings_route(&c.connections, &c.transcription.service) {
                 Ok(RecordingsRoute::Local) => ("local", String::new(), String::new()),
                 Ok(RecordingsRoute::Api(x)) => ("api", x.name.clone(), x.problem().unwrap_or_default()),
@@ -300,8 +299,7 @@ fn speech_jobs(host: &dyn Host, jobs: &crate::speech_api::Jobs, route: &str, bod
             }))
         }
         "speech/transcribe" => match serde_json::from_slice::<Transcribe>(body) {
-            Ok(_) if conn.is_none() => error(StatusCode::CONFLICT, "No speech server is set up. Add one in Settings → Services."),
-            Ok(t) => match jobs.submit(&c.output_dir, &t.id, &conn.unwrap().speech_api()) {
+            Ok(t) => match transcribe_target(&c).and_then(|target| jobs.submit(&c.output_dir, &t.id, target)) {
                 Ok(job) => ok_json(serde_json::to_value(job).unwrap()),
                 Err(e) if e == "no such recording" => error(StatusCode::NOT_FOUND, &e),
                 Err(e) => error(StatusCode::CONFLICT, &e),
@@ -669,8 +667,6 @@ mod tests {
         dir: tempfile::TempDir,
         opened: RefCell<Vec<PathBuf>>,
         picked: Option<PathBuf>,
-        started: RefCell<Vec<PathBuf>>,
-        start_error: Option<String>,
         detected: Option<(String, String)>,
         detect_timeouts: RefCell<Vec<Duration>>,
         mic_tests: RefCell<Vec<(Option<String>, f32)>>,
@@ -683,8 +679,6 @@ mod tests {
                 dir,
                 opened: RefCell::new(Vec::new()),
                 picked: None,
-                started: RefCell::new(Vec::new()),
-                start_error: None,
                 detected: None,
                 detect_timeouts: RefCell::new(Vec::new()),
                 mic_tests: RefCell::new(Vec::new()),
@@ -728,16 +722,6 @@ mod tests {
         fn open_folder(&self, dir: &Path) {
             self.opened.borrow_mut().push(dir.to_path_buf());
         }
-        fn exe_path(&self) -> PathBuf {
-            self.dir.path().join("app").join("audcap.exe")
-        }
-        fn start_transcriber(&self, dir: &Path) -> Result<(), String> {
-            self.started.borrow_mut().push(dir.to_path_buf());
-            self.start_error.clone().map_or(Ok(()), Err)
-        }
-        fn transcriber_status(&self) -> LaunchStatus {
-            LaunchStatus { running: !self.started.borrow().is_empty(), ..Default::default() }
-        }
         fn detect_key(&self, timeout: Duration) -> Option<(String, String)> {
             self.detect_timeouts.borrow_mut().push(timeout);
             self.detected.clone()
@@ -753,13 +737,6 @@ mod tests {
         fn mic_test_stop(&self) {
             self.mic_tests.borrow_mut().push((Some("stopped".into()), 0.0));
         }
-    }
-
-    fn transcriber_project(host: &FakeHost) -> PathBuf {
-        let d = host.dir.path().join("app").join("transcriber");
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("pyproject.toml"), "").unwrap();
-        d
     }
 
     fn req(method: &str, uri: &str, body: &str) -> http::Request<Vec<u8>> {
@@ -1211,15 +1188,6 @@ mod tests {
             fn open_folder(&self, d: &Path) {
                 self.0.open_folder(d)
             }
-            fn exe_path(&self) -> PathBuf {
-                self.0.exe_path()
-            }
-            fn start_transcriber(&self, d: &Path) -> Result<(), String> {
-                self.0.start_transcriber(d)
-            }
-            fn transcriber_status(&self) -> LaunchStatus {
-                self.0.transcriber_status()
-            }
             fn detect_key(&self, t: Duration) -> Option<(String, String)> {
                 self.0.detect_key(t)
             }
@@ -1231,10 +1199,11 @@ mod tests {
         host.0.recording("a.opus", b"OggS");
         let v = json(&handle(&host, &req("GET", &format!("{BASE}/api/speech/jobs"), "")));
         assert_eq!((v["jobs"].as_array().unwrap().len(), v["configured"].as_bool()), (0, Some(false)));
-        let r = handle(&host, &req("POST", &format!("{BASE}/api/speech/transcribe"), r#"{"id":"a.opus"}"#));
-        assert_eq!(r.status(), 409, "not set up");
+        let transcribe = |host: &JobHost, id: &str| handle(host, &req("POST", &format!("{BASE}/api/speech/transcribe"), &format!(r#"{{"id":"{id}"}}"#)));
+        assert_eq!(transcribe(&host, "missing.opus").status(), 404);
+        let r = transcribe(&host, "a.opus");
+        assert_eq!((r.status().as_u16(), json(&r)["source"].as_str()), (200, Some("local")), "This PC needs no set-up");
         assert_eq!(handle(&host, &req("GET", &format!("{BASE}/api/speech/transcribe"), "")).status(), 405);
-        assert_eq!(json(&r)["error"], "No speech server is set up. Add one in Settings → Services.");
         let v = json(&handle(&host, &req("POST", &format!("{BASE}/api/speech/cancel"), r#"{"job_id":7}"#)));
         assert_eq!(v["cancelled"], false);
         // `uses` says what Transcribe on the Recordings page does.
@@ -1250,6 +1219,8 @@ mod tests {
         host.0.edit(|c| c.transcription.service = "w".into());
         let v = jobs(&host);
         assert_eq!((v["uses"].as_str(), v["problem"].as_str()), (Some("api"), Some("“W” can't transcribe recordings. Pick another in Settings → Transcription.")));
+        let r = transcribe(&host, "a.opus");
+        assert_eq!((r.status().as_u16(), json(&r)["error"].as_str()), (409, v["problem"].as_str()), "never another service than the one picked");
         // Without a queue (the window), job requests go to forward_speech.
         let plain = FakeHost::new();
         assert_eq!(handle(&plain, &req("GET", &format!("{BASE}/api/speech/jobs"), "")).status(), 503);
@@ -1446,41 +1417,6 @@ mod tests {
     }
 
     #[test]
-    fn transcriber_start_runs_the_found_folder() {
-        let host = FakeHost::new();
-        let d = transcriber_project(&host);
-        let r = handle(&host, &req("POST", &format!("{BASE}/api/transcriber/start"), ""));
-        assert_eq!(r.status(), 200);
-        assert_eq!(*host.started.borrow(), vec![d.clone()]);
-        let v = json(&handle(&host, &req("GET", &format!("{BASE}/api/transcriber"), "")));
-        assert_eq!(v["dir"], d.to_string_lossy().as_ref());
-        assert_eq!(v["running"], true);
-    }
-
-    #[test]
-    fn transcriber_start_without_a_folder_is_an_error() {
-        let host = FakeHost::new();
-        let r = handle(&host, &req("POST", &format!("{BASE}/api/transcriber/start"), ""));
-        assert_eq!(r.status(), 404);
-        assert!(json(&r)["error"].as_str().unwrap().contains("transcriber_dir"));
-        assert!(host.started.borrow().is_empty());
-        let v = json(&handle(&host, &req("GET", &format!("{BASE}/api/transcriber"), "")));
-        assert!(v["dir"].is_null());
-        assert_eq!(v["running"], false);
-    }
-
-    #[test]
-    fn transcriber_start_failure_is_reported() {
-        let mut host = FakeHost::new();
-        transcriber_project(&host);
-        host.start_error = Some("uv was not found on PATH".into());
-        let r = handle(&host, &req("POST", &format!("{BASE}/api/transcriber/start"), ""));
-        assert_eq!(r.status(), 500);
-        assert_eq!(json(&r)["error"], "uv was not found on PATH");
-        assert_eq!(handle(&host, &req("GET", &format!("{BASE}/api/transcriber/start"), "")).status(), 405);
-    }
-
-    #[test]
     fn detect_key_returns_the_key_or_null() {
         let mut host = FakeHost::new();
         let uri = format!("{BASE}/api/detect-key");
@@ -1493,6 +1429,17 @@ mod tests {
         assert_eq!(v["key"]["name"], "Right Alt");
         assert_eq!(*host.detect_timeouts.borrow(), vec![Duration::from_secs(5); 2]);
         assert_eq!(handle(&host, &req("GET", &uri, "")).status(), 405);
+    }
+
+    #[test]
+    fn the_languages_are_listed_and_an_unknown_one_is_not_downloaded() {
+        let host = FakeHost::new();
+        let uri = format!("{BASE}/api/models");
+        let v = json(&handle(&host, &req("GET", &uri, "")));
+        assert!(v["languages"].as_array().unwrap().iter().any(|l| l["code"] == "te" && l["label"] == "Telugu"));
+        assert_eq!(handle(&host, &req("POST", &uri, r#"{"language":"xx"}"#)).status(), 400);
+        assert_eq!(handle(&host, &req("POST", &uri, "")).status(), 400);
+        assert_eq!(handle(&host, &req("DELETE", &uri, "")).status(), 405);
     }
 
     #[test]

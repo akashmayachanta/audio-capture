@@ -1,5 +1,5 @@
-// Reads the transcript Markdown the transcriber writes next to a recording
-// (format: backend/transcriber/app/markdown.py). Lines that are not transcript
+// Reads the transcript Markdown AudCap writes next to a recording
+// (format: `to_markdown_with` in backend/recorder/src/speech_api.rs). Lines that are not transcript
 // lines are ignored, so hand edits survive.
 
 import { heard, type Listen } from './listen'

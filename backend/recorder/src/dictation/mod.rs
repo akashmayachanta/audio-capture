@@ -1,16 +1,16 @@
 //! Dictation: hold or double-tap a key to speak into the focused field.
-//! The pure parts (`keys`, `gesture`, `controller`, `service`, `overlay_scene`)
-//! are unit-tested; the rest talks to Win32 and the transcriber. `Dictation`
+//! The pure parts (`keys`, `gesture`, `controller`, `overlay_scene`)
+//! are unit-tested; the rest talks to Win32 and the speech engines. `Dictation`
 //! (below) is the glue the tray's app loop drives.
 //!
-//! Transcription runs while the user is still talking: the capture thread cuts
-//! the audio into phrases at pauses (`segmenter`) and a second thread sends them
-//! to the transcriber one by one, in order. On release only the last phrase is
-//! left to do. The speech API engine does the same (`api_phrases`, on by default). `paste_mode` decides whether hands-free dictation pastes each
+//! This PC listens live (`local_live_worker`): the sentence being spoken corrects itself in the
+//! overlay and is pasted once it is finished. For the speech API the capture thread cuts
+//! the audio into phrases at pauses (`segmenter`) and a second thread transcribes them
+//! one by one, in order. On release only the last phrase is
+//! left to do (`api_phrases`, on by default). `paste_mode` decides whether hands-free dictation pastes each
 //! phrase as it arrives or everything at the end.
 
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -18,11 +18,11 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 
-use crate::config::{self, Config, MicReady, PasteMode};
+use crate::config::{self, Config, MicReady, PasteMode, Transcription};
 use crate::connections::{dictation_route, DictationRoute};
+use crate::local_stt::{self, Heard, Next};
 use capture::Capture;
 use warm_mic::WarmMic;
-use client::{Client, DictateError};
 use controller::{Action, Controller, Input, State};
 use gesture::{Detector, Gesture};
 use keys::KeyId;
@@ -30,11 +30,9 @@ use overlay::Overlay;
 use overlay_scene::Phase;
 use paste::PasteOutcome;
 use rawinput::{RawKeys, Stamped};
-use service::{ServiceState, SpeechService};
 
 pub mod capture;
 pub mod claude_stt;
-pub mod client;
 pub mod controller;
 pub mod gesture;
 pub mod keys;
@@ -44,12 +42,8 @@ pub mod overlay_scene;
 pub mod paste;
 pub mod rawinput;
 pub mod segmenter;
-pub mod service;
 pub mod warm_mic;
 pub mod ws_stt;
-
-/// How long a finished dictation waits for the speech service to start and load its model.
-const SERVICE_WAIT: Duration = Duration::from_secs(90);
 
 /// The hold and double-tap keys the config asks for; an empty or unknown name turns that gesture off.
 pub fn keys_from_config(d: &config::Dictation) -> (Option<KeyId>, Option<KeyId>) {
@@ -64,16 +58,11 @@ fn masks_menu(key: &KeyId) -> bool {
     ["LeftAlt", "RightAlt", "LeftWin", "RightWin"].iter().any(|n| KeyId::parse(n).as_ref() == Some(key))
 }
 
-/// What the app loop knows that dictation needs.
-pub struct Env<'a> {
-    pub speech: &'a SpeechService,
-    pub service: ServiceState,
-    pub transcriber_dir: &'a Path,
-}
-
 #[derive(Debug, PartialEq)]
 enum WorkerMsg {
     Phase(Phase),
+    /// This PC: what is heard of the sentence being spoken, replacing the previous draft (`Heard::Draft`).
+    Draft { settled: String, fresh: String },
     /// The text of the next phrase.
     Piece(String),
     /// Nothing more is coming: how many phrases were transcribed, or why it stopped.
@@ -103,97 +92,9 @@ fn join_pieces(pieces: &[String]) -> String {
     pieces.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// Sends one clip to the transcriber, waiting (up to `SERVICE_WAIT`) for the
-/// service to come up. `None` when cancelled.
-fn transcribe_bytes(client: &Client, bytes: &[u8], cancel: &AtomicBool, tx: &Sender<WorkerMsg>) -> Option<Result<String, String>> {
-    let started = Instant::now();
-    let mut phase: Option<Phase> = None;
-    let mut show = |p: Phase| {
-        if phase != Some(p) {
-            phase = Some(p);
-            let _ = tx.send(WorkerMsg::Phase(p));
-        }
-    };
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        if client.health() {
-            show(Phase::Transcribing);
-            match client.dictate(bytes, cancel) {
-                Ok(text) => return Some(Ok(text)),
-                Err(DictateError::Cancelled) => return None,
-                Err(DictateError::NoModel) => {
-                    return Some(Err("No speech model is loaded. Open Settings → Transcription and load one.".into()));
-                }
-                Err(DictateError::Failed(m)) => return Some(Err(m)),
-                Err(DictateError::Loading | DictateError::Unreachable) => {}
-            }
-        }
-        show(Phase::Starting);
-        if started.elapsed() > SERVICE_WAIT {
-            return Some(Err("The speech service did not start. Is the transcriber set up (uv)?".into()));
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
 /// Transcribes the phrases of one dictation as the capture hands them out, in
 /// order, until the capture closes the channel (the recording ended).
-fn stream_worker(phrases: Receiver<Vec<f32>>, bitrate_bps: i32, cancel: Arc<AtomicBool>, tx: Sender<WorkerMsg>) {
-    let client = Client::local();
-    let mut sent = 0;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        match phrases.recv_timeout(Duration::from_millis(50)) {
-            Ok(_) if cancel.load(Ordering::Relaxed) => return, // see `api_stream_worker`
-            Ok(samples) => {
-                let result = match capture::encode_clip(&samples, bitrate_bps) {
-                    Ok(bytes) => transcribe_bytes(&client, &bytes, &cancel, &tx),
-                    Err(e) => Some(Err(format!("Could not encode the dictation: {e}"))),
-                };
-                match result {
-                    None => return,
-                    Some(Ok(text)) => {
-                        sent += 1;
-                        let _ = tx.send(WorkerMsg::Piece(text));
-                    }
-                    Some(Err(e)) => {
-                        let _ = tx.send(WorkerMsg::Done(Err(e)));
-                        return;
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = tx.send(WorkerMsg::Done(Ok(sent)));
-                return;
-            }
-        }
-    }
-}
-
-/// Transcribes a whole saved clip in one go: the fallback when no phrase was
-/// found in it while recording (very quiet speech).
-fn clip_worker(bytes: Vec<u8>, cancel: Arc<AtomicBool>, tx: Sender<WorkerMsg>) {
-    match transcribe_bytes(&Client::local(), &bytes, &cancel, &tx) {
-        None => {}
-        Some(Ok(text)) => {
-            let _ = tx.send(WorkerMsg::Piece(text));
-            let _ = tx.send(WorkerMsg::Done(Ok(1)));
-        }
-        Some(Err(e)) => {
-            let _ = tx.send(WorkerMsg::Done(Err(e)));
-        }
-    }
-}
-
-/// `[dictation] engine = "api"` with `api_phrases`: each phrase to the speech API
-/// as the capture hands it out, in order, with one id for the whole dictation.
-fn api_stream_worker(api: config::SpeechApi, phrases: Receiver<Vec<f32>>, bitrate_bps: i32, cancel: Arc<AtomicBool>, tx: Sender<WorkerMsg>) {
-    let session = uuid::Uuid::new_v4().simple().to_string();
+fn phrase_worker(transcribe: impl Fn(&[f32]) -> Result<String, String>, phrases: Receiver<Vec<f32>>, cancel: Arc<AtomicBool>, tx: Sender<WorkerMsg>) {
     let mut sent = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -201,13 +102,11 @@ fn api_stream_worker(api: config::SpeechApi, phrases: Receiver<Vec<f32>>, bitrat
         }
         match phrases.recv_timeout(Duration::from_millis(50)) {
             // A cancelled capture still hands out its last phrase as it stops (a Ctrl tap
-            // flushes the warm mic's pre-roll): never send that.
+            // flushes the warm mic's pre-roll): never transcribe that.
             Ok(_) if cancel.load(Ordering::Relaxed) => return,
             Ok(samples) => {
                 let started = Instant::now();
-                let result = capture::encode_clip(&samples, bitrate_bps)
-                    .map_err(|e| format!("Could not encode the dictation: {e}"))
-                    .and_then(|bytes| crate::speech_api::dictate_phrase(&api, &bytes, &session));
+                let result = transcribe(&samples);
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -232,22 +131,99 @@ fn api_stream_worker(api: config::SpeechApi, phrases: Receiver<Vec<f32>>, bitrat
     }
 }
 
-/// `[dictation] engine = "api"`: the whole clip to the speech API in one request.
-fn api_worker(api: config::SpeechApi, bytes: Vec<u8>, cancel: Arc<AtomicBool>, tx: Sender<WorkerMsg>) {
+/// One dictation on this PC: loads the model if needed, then transcribes (16 kHz).
+fn dictate_locally(speech: &Transcription, samples: &[i16], tx: &Sender<WorkerMsg>) -> Result<String, String> {
+    local_stt::ENGINE.prepare(&speech.language)?;
     let _ = tx.send(WorkerMsg::Phase(Phase::Transcribing));
-    let result = crate::speech_api::dictate(&api, &bytes);
+    local_stt::ENGINE.dictate(speech, samples)
+}
+
+/// Until the press is `confirmed` as a dictation: only buffers. `None` = cancelled (a tap or a
+/// shortcut), else the frames so far and whether they have ended (a release before the confirm tick).
+fn until_confirmed(frames: &Receiver<Vec<f32>>, confirmed: &AtomicBool, cancel: &AtomicBool) -> Option<(Vec<Vec<f32>>, bool)> {
+    let mut buffered = Vec::new();
+    let mut ended = false;
+    while !ended && !confirmed.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+        match frames.recv_timeout(Duration::from_millis(20)) {
+            Ok(f) => buffered.push(f),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => ended = true,
+        }
+    }
+    (!cancel.load(Ordering::SeqCst)).then_some((buffered, ended))
+}
+
+/// This PC, live: a draft that corrects itself while the user talks, and a `Piece` per finished sentence.
+fn local_live_worker(speech: &Transcription, frames: Receiver<Vec<f32>>, confirmed: &AtomicBool, cancel: &AtomicBool, tx: &Sender<WorkerMsg>) {
+    let Some((buffered, _)) = until_confirmed(&frames, confirmed, cancel) else { return };
+    let loaded = local_stt::ENGINE.prepare(&speech.language);
+    let _ = tx.send(WorkerMsg::Phase(Phase::Transcribing));
+    let mut decimator = crate::audio::extract::Decimator::new();
+    let mut waiting: Vec<f32> = buffered.concat();
+    let next = || {
+        if waiting.is_empty() {
+            match frames.recv_timeout(Duration::from_millis(50)) {
+                Ok(f) => waiting = f,
+                Err(RecvTimeoutError::Timeout) => {}
+                // A cancelled capture closes the channel too.
+                Err(RecvTimeoutError::Disconnected) if !cancel.load(Ordering::SeqCst) => return Next::End,
+                Err(RecvTimeoutError::Disconnected) => {}
+            }
+        }
+        // Whatever else piled up while the last audio was worked on.
+        waiting.extend(frames.try_iter().flatten());
+        if cancel.load(Ordering::SeqCst) {
+            return Next::Cancelled;
+        }
+        if waiting.is_empty() { Next::Nothing } else { Next::Audio(decimator.push(&std::mem::take(&mut waiting))) }
+    };
+    let done = loaded.and_then(|()| {
+        local_stt::ENGINE.listen(speech, next, |h| {
+            let _ = tx.send(match h {
+                Heard::Final(text) => WorkerMsg::Piece(text),
+                Heard::Draft { settled, fresh } => WorkerMsg::Draft { settled, fresh },
+            });
+        })
+    });
+    if !cancel.load(Ordering::SeqCst) {
+        let _ = tx.send(WorkerMsg::Done(done));
+    }
+}
+
+/// This PC, a whole saved clip in one go: the fallback when no phrase was
+/// found in it while recording (very quiet speech).
+fn local_clip_worker(speech: &Transcription, opus: &[u8], cancel: &AtomicBool, tx: &Sender<WorkerMsg>) {
+    let result = local_stt::clip_16k(opus).and_then(|samples| dictate_locally(speech, &samples, tx));
+    finish_clip(result, cancel, tx);
+}
+
+/// Reports the text of a whole clip.
+fn finish_clip(result: Result<String, String>, cancel: &AtomicBool, tx: &Sender<WorkerMsg>) {
     if cancel.load(Ordering::Relaxed) {
         return;
     }
-    match result {
-        Ok(text) => {
-            let _ = tx.send(WorkerMsg::Piece(text));
-            let _ = tx.send(WorkerMsg::Done(Ok(1)));
-        }
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Done(Err(e)));
-        }
-    }
+    let done = result.map(|text| {
+        let _ = tx.send(WorkerMsg::Piece(text));
+        1
+    });
+    let _ = tx.send(WorkerMsg::Done(done));
+}
+
+/// An http service with `api_phrases`: each phrase to the speech API, with one
+/// id for the whole dictation.
+fn api_stream_worker(api: config::SpeechApi, phrases: Receiver<Vec<f32>>, bitrate_bps: i32, cancel: Arc<AtomicBool>, tx: Sender<WorkerMsg>) {
+    let session = uuid::Uuid::new_v4().simple().to_string();
+    let transcribe = |samples: &[f32]| {
+        let clip = capture::encode_clip(samples, bitrate_bps).map_err(|e| format!("Could not encode the dictation: {e}"))?;
+        crate::speech_api::dictate_phrase(&api, &clip, &session)
+    };
+    phrase_worker(transcribe, phrases, cancel, tx);
+}
+
+/// `[dictation] engine = "api"`: the whole clip to the speech API in one request.
+fn api_worker(api: config::SpeechApi, bytes: Vec<u8>, cancel: Arc<AtomicBool>, tx: Sender<WorkerMsg>) {
+    let _ = tx.send(WorkerMsg::Phase(Phase::Transcribing));
+    finish_clip(crate::speech_api::dictate(&api, &bytes), &cancel, &tx);
 }
 
 /// How the socket worker paces itself.
@@ -293,24 +269,7 @@ fn socket_worker(mut proto: Box<dyn claude_stt::StreamProto>, open: Opener, fram
     let cancelled = || cancel.load(Ordering::SeqCst);
 
     // 1. Until it is a dictation: only buffer.
-    let mut buffered = Vec::new();
-    let mut ended = false;
-    while !confirmed.load(Ordering::SeqCst) {
-        if cancelled() {
-            return;
-        }
-        match frames.recv_timeout(Duration::from_millis(20)) {
-            Ok(f) => buffered.push(f),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                ended = true;
-                break;
-            }
-        }
-    }
-    if cancelled() {
-        return; // a tap or a shortcut: the capture was cancelled before it stopped
-    }
+    let Some((buffered, ended)) = until_confirmed(&frames, &confirmed, &cancel) else { return };
 
     // 2. Token and connection (frames keep queueing meanwhile).
     let started = Instant::now();
@@ -497,6 +456,8 @@ pub struct Dictation {
     paste_rx: Receiver<String>,
     /// Phrases transcribed so far that are waiting to be pasted together at the end.
     pieces: Vec<String>,
+    /// This PC: the sentence being spoken, as heard so far (settled words, newest words).
+    draft: (String, String),
     /// Something of this dictation has already been pasted.
     live_pasted: bool,
     /// This dictation is (or became) hands-free: no key is held down.
@@ -509,7 +470,7 @@ pub struct Dictation {
     warm: Option<WarmMic>,
     /// When the last dictation ended (`mic_ready = "recent"`); a tap (Ctrl+C) is not one.
     last_dictation: Option<Instant>,
-    /// Claude engine: set once the press is a dictation, so the worker may connect.
+    /// Live engines: set once the press is a dictation, so the worker may begin.
     confirmed: Option<Arc<AtomicBool>>,
     /// Claude engine: renews the sign-in before a dictation needs it.
     refresher: crate::claude_auth::Refresher,
@@ -555,6 +516,7 @@ impl Dictation {
             paste_jobs,
             paste_rx,
             pieces: Vec::new(),
+            draft: Default::default(),
             live_pasted: false,
             hands_free: false,
             fallback: None,
@@ -640,6 +602,8 @@ impl Dictation {
             w.cancel.store(true, Ordering::Relaxed);
         }
         self.pieces.clear();
+        self.draft = Default::default();
+        self.show_text();
         self.fallback = None;
         self.confirmed = None;
         self.stream_dropped = false;
@@ -655,7 +619,7 @@ impl Dictation {
 
     /// Reads keys, advances the state machine and carries out what it asks.
     /// Returns messages to show the user (toasts).
-    pub fn poll(&mut self, now: Instant, env: &Env) -> Vec<String> {
+    pub fn poll(&mut self, now: Instant) -> Vec<String> {
         let keys: Vec<Stamped> = self.raw.as_ref().map(|(_, rx)| rx.try_iter().collect()).unwrap_or_default();
         for stamped in keys {
             let ms = self.ms(stamped.at);
@@ -682,6 +646,10 @@ impl Dictation {
                     }
                 }
                 WorkerMsg::Phase(_) => {}
+                WorkerMsg::Draft { settled, fresh } => {
+                    self.draft = (settled, fresh);
+                    self.show_text();
+                }
                 WorkerMsg::Piece(text) => {
                     let text = text.trim();
                     if text.is_empty() {
@@ -694,12 +662,13 @@ impl Dictation {
                     }
                 }
                 WorkerMsg::Done(Ok(0)) if self.fallback.is_some() => {
-                    // No phrase was found while recording: let the transcriber judge the whole clip.
+                    // No phrase was found while recording: the whole clip decides.
                     let bytes = self.fallback.take().unwrap_or_default();
                     if let Ok(DictationRoute::Http(api)) = self.route() {
                         self.spawn_work("dictation-api", move |cancel, tx| api_worker(api, bytes, cancel, tx));
                     } else {
-                        self.spawn_work("dictation-transcribe", move |cancel, tx| clip_worker(bytes, cancel, tx));
+                        let speech = self.cfg.transcription.clone();
+                        self.spawn_work("dictation-local", move |cancel, tx| local_clip_worker(&speech, &bytes, &cancel, &tx));
                     }
                 }
                 WorkerMsg::Done(Ok(_)) => {
@@ -746,7 +715,7 @@ impl Dictation {
 
         while let Some(input) = self.queue.pop_front() {
             for action in self.controller.handle(input) {
-                self.execute(action, env);
+                self.execute(action);
             }
             if self.controller.state() == State::Toggle {
                 self.hands_free = true;
@@ -814,15 +783,13 @@ impl Dictation {
         dictation_route(&self.cfg.connections, &self.cfg.dictation.service)
     }
 
-    fn ensure_server(&mut self, env: &Env) {
-        if matches!(self.route(), Ok(DictationRoute::Local)) && env.service == ServiceState::Down {
-            if let Err(e) = env.speech.start(env.transcriber_dir, None) {
-                self.notices.push(e);
-            }
+    fn load_model(&self) {
+        if matches!(self.route(), Ok(DictationRoute::Local)) && !local_stt::ENGINE.ready(&self.cfg.transcription.language) {
+            local_stt::ENGINE.preload(&self.cfg.transcription.language);
         }
     }
 
-    fn execute(&mut self, action: Action, env: &Env) {
+    fn execute(&mut self, action: Action) {
         tracing::debug!("dictation action {action:?}");
         let keep_audio = self.cfg.dictation.keep_audio;
         match action {
@@ -841,11 +808,13 @@ impl Dictation {
                 // Without `api_phrases` the API gets the whole clip at the end: no phrases, no stream worker.
                 // Claude and WebSocket get the live frames instead of phrases (their server cuts the phrases).
                 let socket = matches!(route, DictationRoute::Ws(_) | DictationRoute::Claude(_));
+                // This PC listens to the live frames too.
+                let live = socket || matches!(route, DictationRoute::Local);
                 let (phrases_tx, phrases) = mpsc::channel();
-                let phrases_tx = (!socket && (!uses_api || self.cfg.dictation.api_phrases)).then_some(phrases_tx);
+                let phrases_tx = (uses_api && self.cfg.dictation.api_phrases).then_some(phrases_tx);
                 let streaming = phrases_tx.is_some();
                 let (frames_tx, frames) = mpsc::channel();
-                let frames_tx = socket.then_some(frames_tx);
+                let frames_tx = live.then_some(frames_tx);
                 if uses_warm_mic(&self.cfg.dictation) && self.warm.is_none() && self.raw.is_some() {
                     // "recent" after a quiet spell: opened now (this dictation may still lose
                     // its first moment) and kept for the next ones.
@@ -860,7 +829,7 @@ impl Dictation {
                 match started {
                     Ok(c) => {
                         self.capture = Some(c);
-                        if socket {
+                        if live {
                             let confirmed = Arc::new(AtomicBool::new(false));
                             self.confirmed = Some(confirmed.clone());
                             if let DictationRoute::Ws(api) = route {
@@ -874,13 +843,14 @@ impl Dictation {
                                 self.spawn_work("dictation-claude", move |cancel, tx| {
                                     socket_worker(Box::new(claude_stt::Transcript::new()), open, frames, confirmed, cancel, tx, SocketTimings::REAL)
                                 });
+                            } else {
+                                let speech = self.cfg.transcription.clone();
+                                self.spawn_work("dictation-local-live", move |cancel, tx| local_live_worker(&speech, frames, &confirmed, &cancel, &tx));
                             }
                         } else if streaming {
                             let bitrate_bps = self.cfg.bitrate_kbps as i32 * 1000;
                             if let DictationRoute::Http(api) = route {
                                 self.spawn_work("dictation-api-stream", move |cancel, tx| api_stream_worker(api, phrases, bitrate_bps, cancel, tx));
-                            } else {
-                                self.spawn_work("dictation-stream", move |cancel, tx| stream_worker(phrases, bitrate_bps, cancel, tx));
                             }
                         }
                     }
@@ -892,7 +862,7 @@ impl Dictation {
                     c.store(true, Ordering::SeqCst);
                 }
             }
-            Action::EnsureServer => self.ensure_server(env),
+            Action::LoadModel => self.load_model(),
             Action::ShowListening => {
                 if let Some(o) = &mut self.overlay {
                     o.show(Phase::Listening);
@@ -915,7 +885,7 @@ impl Dictation {
                     c.cancel(keep_audio);
                 }
             }
-            Action::FinishCapture => self.finish(env),
+            Action::FinishCapture => self.finish(),
             Action::CancelTranscription => self.cancel_work(),
             Action::Paste(text) => self.paste(text),
             Action::Notify(message) => self.notices.push(message),
@@ -924,7 +894,7 @@ impl Dictation {
 
     /// Stops the mic. The phrases spoken so far are already transcribed (or on
     /// their way); the capture hands out the last one as it stops.
-    fn finish(&mut self, env: &Env) {
+    fn finish(&mut self) {
         self.last_dictation = Some(Instant::now());
         let Some(capture) = self.take_capture() else {
             self.cancel_work();
@@ -941,18 +911,19 @@ impl Dictation {
             _ => None,
         };
         let uses_api = api.is_some();
-        self.ensure_server(env);
+        self.load_model();
         match capture.finish(self.cfg.dictation.keep_audio) {
             Ok(Some(clip)) => {
                 if self.work.is_some() {
-                    // Phrases are on their way; the whole clip is only for when none was found.
+                    // The text is on its way; the whole clip is only for when none was found.
                     self.fallback = Some(clip.bytes);
                 } else if let Some(api) = api {
                     self.spawn_work("dictation-api", move |cancel, tx| api_worker(api, clip.bytes, cancel, tx));
                 } else {
-                    self.spawn_work("dictation-transcribe", move |cancel, tx| clip_worker(clip.bytes, cancel, tx));
+                    let speech = self.cfg.transcription.clone();
+                    self.spawn_work("dictation-local", move |cancel, tx| local_clip_worker(&speech, &clip.bytes, &cancel, &tx));
                 }
-                let phase = if uses_api || env.service == ServiceState::Up { Phase::Transcribing } else { Phase::Starting };
+                let phase = if uses_api || local_stt::ENGINE.ready(&self.cfg.transcription.language) { Phase::Transcribing } else { Phase::Starting };
                 if let Some(o) = &mut self.overlay {
                     o.show(phase);
                 }
@@ -1001,6 +972,14 @@ impl Dictation {
         let c = self.capture.take()?;
         self.noise_floor = c.noise_floor().or(self.noise_floor);
         Some(c)
+    }
+
+    /// The text not pasted yet, next to the waveform.
+    fn show_text(&mut self) {
+        let settled = join_pieces(&[self.pieces.join(" "), self.draft.0.clone()]);
+        if let Some(o) = &mut self.overlay {
+            o.set_text(&settled, &self.draft.1);
+        }
     }
 
     /// Queues `text` for the paste thread.
@@ -1163,74 +1142,84 @@ mod tests {
         assert_eq!(pieces(&["  "]), "");
     }
 
-    #[test]
-    fn the_stream_worker_reports_done_when_the_recording_ends_without_phrases() {
-        let (phrases_tx, phrases) = mpsc::channel::<Vec<f32>>();
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker = std::thread::spawn(move || stream_worker(phrases, 24_000, cancel, tx));
-        drop(phrases_tx);
-        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)), Ok(WorkerMsg::Done(Ok(0)))));
-        worker.join().unwrap();
+    /// A live worker on its own frames: what it sent.
+    fn live(frames: Vec<Vec<f32>>, confirmed: bool, cancel: bool) -> Vec<WorkerMsg> {
+        let (frames_tx, rx) = mpsc::channel();
+        frames.into_iter().for_each(|f| frames_tx.send(f).unwrap());
+        drop(frames_tx);
+        let (tx, out) = mpsc::channel();
+        local_live_worker(&Transcription::default(), rx, &AtomicBool::new(confirmed), &AtomicBool::new(cancel), &tx);
+        drop(tx);
+        // The first draft may be an empty one.
+        let nothing = |m: &WorkerMsg| matches!(m, WorkerMsg::Phase(_)) || *m == WorkerMsg::Draft { settled: String::new(), fresh: String::new() };
+        out.iter().filter(|m| !nothing(m)).collect()
     }
 
     #[test]
-    fn a_cancelled_stream_worker_stops_without_a_word() {
-        let (_phrases_tx, phrases) = mpsc::channel::<Vec<f32>>();
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(true));
-        let flag = cancel.clone();
-        let worker = std::thread::spawn(move || stream_worker(phrases, 24_000, flag, tx));
-        worker.join().unwrap();
-        assert!(rx.try_recv().is_err());
+    fn a_live_dictation_without_speech_is_done_without_text() {
+        let quiet = || vec![vec![0.0; 960]; 60];
+        assert_eq!(live(quiet(), true, false), [WorkerMsg::Done(Ok(0))]);
+        assert_eq!(live(quiet(), false, false), [WorkerMsg::Done(Ok(0))], "released before the confirm tick");
     }
 
-    /// Plays a 48 kHz mono 16-bit WAV (`AUDCAP_TEST_WAV`) through the capture at
-    /// real-time speed and prints each phrase's text as the service returns it.
     #[test]
-    #[ignore = "needs the speech service with a model loaded, and AUDCAP_TEST_WAV"]
-    fn phrases_of_a_wav_are_transcribed_while_it_plays() {
-        use ringbuf::traits::{Producer, Split};
+    fn a_cancelled_live_dictation_ends_without_a_word() {
+        assert_eq!(live(vec![vec![0.5; 960]; 10], true, true), []);
+        assert_eq!(live(vec![vec![0.5; 960]; 10], false, true), []);
+    }
+
+    /// Plays a mono 16-bit WAV (`AUDCAP_TEST_WAV`, 16 or 48 kHz) into the live worker at real-time
+    /// speed, with `AUDCAP_TEST_WORDS` (comma-separated) if set. Prints each finished sentence, how far behind the drafts ran, and the text.
+    #[test]
+    #[ignore = "needs AUDCAP_TEST_WAV"]
+    fn a_wav_is_heard_live() {
         let wav = std::fs::read(std::env::var("AUDCAP_TEST_WAV").expect("AUDCAP_TEST_WAV")).unwrap();
+        let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
         let data = wav.windows(4).position(|w| w == b"data").expect("a data chunk") + 8;
-        let samples: Vec<f32> = wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::default();
-        cfg.output_dir = dir.path().to_path_buf();
-        let (mut prod, cons) = ringbuf::HeapRb::<f32>::new(48_000 * 2).split();
-        let (phrases_tx, phrases) = mpsc::channel();
-        let cap = Capture::from_ring(&cfg, Local::now(), cons, Some(phrases_tx), None).unwrap();
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker = std::thread::spawn(move || stream_worker(phrases, 24_000, cancel, tx));
-        let start = Instant::now();
-        let mut texts = Vec::new();
-        let drain = |texts: &mut Vec<String>, wait: Duration| -> bool {
-            match rx.recv_timeout(wait) {
-                Ok(WorkerMsg::Piece(t)) => {
-                    println!("{:6.2}s  PIECE {t:?}", start.elapsed().as_secs_f32());
-                    texts.push(t);
-                    false
-                }
-                Ok(WorkerMsg::Done(r)) => {
-                    println!("{:6.2}s  DONE {r:?}", start.elapsed().as_secs_f32());
-                    assert!(r.is_ok());
-                    true
-                }
-                Ok(WorkerMsg::Dropped(m)) => panic!("{m}"),
-                Ok(WorkerMsg::Phase(_)) | Err(_) => false,
-            }
+        let read: Vec<f32> = wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let samples: Vec<f32> = match rate {
+            48_000 => read,
+            16_000 => read.windows(2).flat_map(|w| [w[0], w[0] + (w[1] - w[0]) / 3.0, w[0] + (w[1] - w[0]) * 2.0 / 3.0]).collect(),
+            r => panic!("{r} Hz"),
         };
-        for chunk in samples.chunks(480) {
-            prod.push_slice(chunk);
-            drain(&mut texts, Duration::from_millis(10));
+        local_stt::ENGINE.prepare("en").unwrap();
+        let (frames_tx, frames) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let words = std::env::var("AUDCAP_TEST_WORDS").map(|w| w.split(',').map(str::to_string).collect()).unwrap_or_default();
+        let speech = Transcription { words, ..Default::default() };
+        let worker = std::thread::spawn(move || local_live_worker(&speech, frames, &AtomicBool::new(true), &AtomicBool::new(false), &tx));
+        let start = Instant::now();
+        let feeder = std::thread::spawn(move || {
+            for (i, f) in samples.chunks(960).enumerate() {
+                std::thread::sleep((start + Duration::from_millis(20 * i as u64)).saturating_duration_since(Instant::now()));
+                frames_tx.send(f.to_vec()).unwrap();
+            }
+            println!("{:6.2}s  RELEASE", start.elapsed().as_secs_f32());
+        });
+        let (mut texts, mut drafts, mut last, mut changed) = (Vec::new(), 0, String::new(), 0);
+        let verbose = std::env::var_os("AUDCAP_TEST_DRAFTS").is_some();
+        for m in rx {
+            let at = start.elapsed().as_secs_f32();
+            match m {
+                WorkerMsg::Draft { settled, fresh } => {
+                    let now = format!("{settled} | {fresh}");
+                    if verbose { println!("{at:6.2}s    {now}"); }
+                    drafts += 1;
+                    let words = |s: &str| s.replace('|', "").split_whitespace().map(str::to_string).collect::<Vec<_>>();
+                    let (old, new) = (words(&last), words(&now));
+                    changed += usize::from(old.len() > 1 && !new.is_empty() && !new.starts_with(&old));
+                    last = now;
+                }
+                WorkerMsg::Piece(t) => { println!("{at:6.2}s  FINAL {t}"); texts.push(t); }
+                WorkerMsg::Done(r) => println!("{at:6.2}s  DONE {r:?}, {drafts} drafts, {changed} corrected earlier words"),
+                WorkerMsg::Phase(_) => {}
+                WorkerMsg::Dropped(m) => panic!("{m}"),
+            }
         }
-        println!("{:6.2}s  RELEASE (audio is {:.2}s)", start.elapsed().as_secs_f32(), samples.len() as f32 / 48_000.0);
-        cap.finish(false).unwrap().expect("a clip");
-        while !drain(&mut texts, Duration::from_secs(30)) {}
+        feeder.join().unwrap();
         worker.join().unwrap();
-        println!("TEXT {:?}", join_pieces(&texts));
-        assert!(!join_pieces(&texts).is_empty());
+        println!("TEXT {}", join_pieces(&texts));
+        assert!(!texts.is_empty());
     }
 
     mod claude {

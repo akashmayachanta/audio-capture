@@ -30,7 +30,7 @@ pub struct MicView {
     pub threshold: f32,
     /// The last frame counted as speech.
     pub speech: bool,
-    /// Phrases cut so far (each would be sent to the transcriber on its own).
+    /// Phrases cut so far (each would be transcribed on its own).
     pub phrases: u32,
     pub last_phrase_secs: Option<f64>,
     pub secs: f64,

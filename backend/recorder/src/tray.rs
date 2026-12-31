@@ -10,7 +10,6 @@ use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use crate::config::{CaptureMode, Config};
 use crate::connections::{self, Choice, Feature};
 use crate::controller::State;
-use crate::dictation::service::{self, MenuView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconKind {
@@ -86,11 +85,6 @@ pub enum MenuCommand {
     Dictate,
     ToggleAuto,
     Mode(CaptureMode),
-    /// A model in the speech service submenu: start the service with it, or
-    /// switch the running one to it (an id from `service::MODELS`).
-    SpeechModel(&'static str),
-    /// Stop the speech (transcriber) service.
-    StopSpeech,
     /// Use this service for dictation: `connections::LOCAL` or a connection id.
     DictationService(String),
     /// Use this service for Transcribe on the Recordings page.
@@ -111,11 +105,6 @@ pub struct Tray {
     marker: MenuItem,
     auto: CheckMenuItem,
     modes: [(CaptureMode, CheckMenuItem); 3],
-    speech: Submenu,
-    speech_models: Vec<(&'static str, CheckMenuItem)>,
-    speech_stop: MenuItem,
-    /// What the speech submenu shows now; `None` = re-apply on the next `set_service`.
-    speech_view: Option<MenuView>,
     dictation_service: ServicePicker,
     transcription_service: ServicePicker,
     open_folder: MenuItem,
@@ -137,14 +126,6 @@ impl Tray {
             (CaptureMode::Both, CheckMenuItem::new("Microphone + system", true, false, None)),
         ];
         let capture = Submenu::with_items("Capture", true, &[&modes[0].1, &modes[1].1, &modes[2].1])?;
-        let speech_models: Vec<(&'static str, CheckMenuItem)> =
-            service::MODELS.iter().map(|(id, label)| (*id, CheckMenuItem::new(*label, true, false, None))).collect();
-        let speech_stop = MenuItem::new("Stop speech service", false, None);
-        let speech = Submenu::new("Speech service", true);
-        for (_, item) in &speech_models {
-            speech.append(item)?;
-        }
-        speech.append_items(&[&PredefinedMenuItem::separator(), &speech_stop])?;
         let dictation_service = ServicePicker::new("Dictation service");
         let transcription_service = ServicePicker::new("Transcription service");
         let open_folder = MenuItem::new("Open recordings folder", true, None);
@@ -162,7 +143,6 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &dictation_service.menu,
             &transcription_service.menu,
-            &speech,
             &PredefinedMenuItem::separator(),
             &open_folder,
             &recordings,
@@ -188,10 +168,6 @@ impl Tray {
             marker,
             auto,
             modes,
-            speech,
-            speech_models,
-            speech_stop,
-            speech_view: None,
             dictation_service,
             transcription_service,
             open_folder,
@@ -199,26 +175,6 @@ impl Tray {
             settings,
             quit,
         })
-    }
-
-    /// Shows the speech service's state in its submenu. Cheap when unchanged.
-    pub fn set_service(&mut self, view: MenuView) {
-        if self.speech_view.as_ref() == Some(&view) {
-            return;
-        }
-        self.speech.set_text(&view.title);
-        for ((_, item), m) in self.speech_models.iter().zip(&view.models) {
-            item.set_text(&m.text);
-            item.set_enabled(m.enabled);
-            item.set_checked(m.checked);
-        }
-        self.speech_stop.set_enabled(view.stop_enabled);
-        self.speech_view = Some(view);
-    }
-
-    /// Check items toggle themselves on click: makes the next `set_service` re-apply its view.
-    pub fn invalidate_service(&mut self) {
-        self.speech_view = None;
     }
 
     pub fn command_for(&self, id: &MenuId) -> Option<MenuCommand> {
@@ -233,10 +189,6 @@ impl Tray {
             Some(MenuCommand::Marker)
         } else if is(self.auto.id()) {
             Some(MenuCommand::ToggleAuto)
-        } else if is(self.speech_stop.id()) {
-            Some(MenuCommand::StopSpeech)
-        } else if let Some((model, _)) = self.speech_models.iter().find(|(_, item)| is(item.id())) {
-            Some(MenuCommand::SpeechModel(model))
         } else if let Some(v) = self.dictation_service.value_for(id) {
             Some(MenuCommand::DictationService(v))
         } else if let Some(v) = self.transcription_service.value_for(id) {

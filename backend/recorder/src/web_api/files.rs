@@ -147,6 +147,13 @@ pub fn recording_json(root: &Path, r: &Recording) -> RecordingJson {
     }
 }
 
+/// A recording's path and details, when `id` resolves inside `root`.
+pub fn find_recording(root: &Path, id: &str) -> Option<(PathBuf, RecordingJson)> {
+    let path = resolve_recording(root, id)?;
+    let rec = crate::recordings::list(root).iter().map(|r| recording_json(root, r)).find(|r| r.id == id)?;
+    Some((path, rec))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

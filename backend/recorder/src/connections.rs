@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ClaudeVoice, SpeechApi};
 
-/// The service value for the transcriber on this PC. Never a connection id.
+/// The service value for this PC (`local_stt`). Never a connection id.
 pub const LOCAL: &str = "local";
 
 /// One speech service. `kind` stays a string, and fields this build doesn't know

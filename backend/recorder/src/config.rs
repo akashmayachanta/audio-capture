@@ -36,7 +36,7 @@ pub enum PasteMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DictationEngine {
-    /// The local transcriber, phrase by phrase while you talk.
+    /// On this PC, phrase by phrase while you talk.
     #[default]
     Local,
     /// The `[speech_api]` endpoint: phrase by phrase while you talk (see
@@ -99,7 +99,7 @@ pub struct Dictation {
     /// Listening stops by itself after this long.
     pub max_secs: u64,
     pub paste_mode: PasteMode,
-    /// `"local"` (the transcriber on this PC) or a `[[connections]]` id.
+    /// `"local"` (this PC) or a `[[connections]]` id.
     pub service: String,
     /// Legacy: read by `config_migrate` only, never written.
     #[serde(skip_serializing)]
@@ -134,7 +134,7 @@ impl Default for Dictation {
 }
 
 /// An OpenAI-compatible speech-to-text API (`POST {base_url}/audio/transcriptions`),
-/// an alternative to the local transcriber; see `speech_api`. Empty = not set up.
+/// an alternative to this PC; see `speech_api`. Empty = not set up.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpeechApi {
@@ -209,9 +209,6 @@ pub struct Config {
     pub min_duration_secs: u64,
     pub hotkeys: Hotkeys,
     pub start_with_windows: bool,
-    /// The Python transcriber's folder (with `pyproject.toml`) for the window's
-    /// Start button; empty = found next to the exe or in the repo.
-    pub transcriber_dir: PathBuf,
     /// Loopback port of the recordings API for other local apps
     /// (`web_api::server`, `http://127.0.0.1:<port>/api/`); 0 = off. Read at tray start.
     pub web_port: u16,
@@ -232,13 +229,18 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Transcription {
-    /// `"local"` (the transcriber on this PC) or an http `[[connections]]` id.
+    /// `"local"` (this PC) or an http `[[connections]]` id.
     pub service: String,
+    /// The one language spoken, on this PC (dictation too): `en`, `ru`, `uk`, or that of a
+    /// model file added to the models folder (see `local_stt`). Services have their own.
+    pub language: String,
+    /// Names and terms recognition on this PC leans towards (dictation too).
+    pub words: Vec<String>,
 }
 
 impl Default for Transcription {
     fn default() -> Self {
-        Self { service: crate::connections::LOCAL.into() }
+        Self { service: crate::connections::LOCAL.into(), language: "en".into(), words: Vec::new() }
     }
 }
 
@@ -282,7 +284,6 @@ impl Default for Config {
             min_duration_secs: 30,
             hotkeys: Hotkeys::default(),
             start_with_windows: false,
-            transcriber_dir: PathBuf::new(),
             web_port: 8766,
             dictation: Dictation::default(),
             connections: Vec::new(),
@@ -343,6 +344,19 @@ impl Config {
         self.release_grace_secs = self.release_grace_secs.clamp(1, 600);
         self.min_duration_secs = self.min_duration_secs.min(3600);
         self.dictation.max_secs = self.dictation.max_secs.clamp(5, 600);
+        self.transcription.language = self.transcription.language.trim().to_string();
+        if self.transcription.language.is_empty() {
+            self.transcription.language = "en".into();
+        }
+        if self.transcription.language.eq_ignore_ascii_case(crate::local_stt::AUTO) {
+            self.transcription.language = crate::local_stt::AUTO.into();
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.transcription.words = std::mem::take(&mut self.transcription.words)
+            .into_iter()
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty() && seen.insert(w.to_lowercase()))
+            .collect();
         self.dictation.noise_margin_db = self.dictation.noise_margin_db.clamp(3, 30);
         self.dictation.min_phrase_secs = self.dictation.min_phrase_secs.min(14);
         self.dictation.server_url = self.dictation.server_url.trim().trim_end_matches('/').to_string();
@@ -409,6 +423,24 @@ pub fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_files_get_a_language_and_lose_the_transcriber_folder() {
+        let c = Config::parse("transcriber_dir = \"C:/t\"\n[transcription]\nservice = \"local\"\n").unwrap();
+        assert_eq!(c.transcription.language, "en");
+        assert!(!c.to_toml().contains("transcriber_dir"));
+        let c = Config::parse("[transcription]\nservice = \"local\"\nlanguage = \" ru \"\n").unwrap();
+        assert_eq!(c.transcription.language, "ru");
+        assert_eq!(Config::parse("[transcription]\nservice = \"local\"\nlanguage = \"\"\n").unwrap().transcription.language, "en");
+    }
+
+    #[test]
+    fn custom_words_are_trimmed_without_repeats_and_survive_a_save() {
+        assert!(Config::parse("[transcription]\nservice = \"local\"\n").unwrap().transcription.words.is_empty());
+        let c = Config::parse("[transcription]\nservice = \"local\"\nwords = [\" GraphQL \", \"\", \"graphql\", \"Pull Request\"]\n").unwrap();
+        assert_eq!(c.transcription.words, ["GraphQL", "Pull Request"]);
+        assert_eq!(Config::parse(&c.to_toml()).unwrap().transcription.words, c.transcription.words);
+    }
 
     #[test]
     fn dictation_shortcut_defaults_to_ctrl_alt_d_and_old_configs_get_it() {

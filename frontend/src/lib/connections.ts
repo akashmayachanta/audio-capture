@@ -3,7 +3,7 @@
 
 import type { Config, Connection } from './api'
 
-/** The service value for the transcriber on this PC. Never a connection id. */
+/** The service value for this PC. Never a connection id. */
 export const LOCAL = 'local'
 
 export type Feature = 'dictation' | 'recordings' | 'summary'
@@ -79,9 +79,10 @@ export function choices(list: Connection[], feature: Feature, current: string): 
   return out
 }
 
+type Picked = { service: string }
 type User = 'Dictation' | 'Transcription' | 'Summaries'
 
-export function usedBy(cfg: { dictation: Pick<Config['dictation'], 'service'> } & Pick<Config, 'transcription' | 'summary'>, id: string): User[] {
+export function usedBy(cfg: { dictation: Picked; transcription: Picked; summary: Picked }, id: string): User[] {
   const out: User[] = []
   if (cfg.dictation.service === id) out.push('Dictation')
   if (cfg.transcription.service === id) out.push('Transcription')
@@ -119,7 +120,7 @@ export function summaryAfterAdd(current: string, list: Connection[]): string {
  * in connections.rs), so the window knows it even when the tray's web server is off.
  * `problem` is non-empty when the chosen service can't be used yet.
  */
-export function recordingsRoute(cfg: Pick<Config, 'connections' | 'transcription'>): { uses: 'local' | 'api'; name: string; problem: string } {
+export function recordingsRoute(cfg: Pick<Config, 'connections'> & { transcription: Picked }): { uses: 'local' | 'api'; name: string; problem: string } {
   const id = cfg.transcription.service
   if (id === LOCAL) return { uses: 'local', name: '', problem: '' }
   const c = cfg.connections.find((x) => x.id === id)

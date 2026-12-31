@@ -35,7 +35,7 @@ type Writer = OggOpusWriter<BufWriter<File>>;
 pub struct Clip {
     /// Where it was saved (deleted again when audio is not kept).
     pub path: PathBuf,
-    /// The whole Ogg Opus file, for the transcriber.
+    /// The whole Ogg Opus file, for the speech service.
     pub bytes: Vec<u8>,
     pub secs: f64,
 }
@@ -57,7 +57,7 @@ pub fn clip_path(output_dir: &Path, start: DateTime<Local>) -> PathBuf {
     path
 }
 
-/// A phrase (48 kHz mono samples) as a small Ogg Opus clip of its own, for the transcriber.
+/// A phrase (48 kHz mono samples) as a small Ogg Opus clip of its own, for the speech service.
 pub fn encode_clip(samples: &[f32], bitrate_bps: i32) -> Result<Vec<u8>> {
     let mut writer = OggOpusWriter::new(Vec::new(), 1, bitrate_bps, &[])?;
     let mut frame = [0f32; FRAME];

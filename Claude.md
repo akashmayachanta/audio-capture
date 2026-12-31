@@ -10,7 +10,7 @@ AudCap records meetings on Windows. It writes the mic to the left channel and sy
 1. Leave all changes uncommitted. The user commits. Do not run `git commit`, `git push`, or make branches.
 2. Write the test first for each logic change.
 3. Keep logic in pure, testable code: `controller.rs`, `web_api/mod.rs`, `dictation/*` state machines, `frontend/src/lib/*.ts`.
-4. Do not write tests for the Python transcriber (`backend/transcriber/`).
+4. Do not change `backend/tinyasr/src`: it is a copy of the upstream code. See `backend/tinyasr/VENDORED.md`.
 5. Keep `npm run check` at 0 errors and 0 warnings.
 
 ## Build and test
@@ -45,6 +45,6 @@ Run all build commands from PowerShell. In Git Bash, `/usr/bin/link` replaces MS
 - Set `AUDCAP_CONFIG` to a scratch config. This keeps the user's config and recordings safe.
 - **Do not start a second tray (`audcap.exe` with no arguments), also not with `AUDCAP_CONFIG`.** It rewrites the real `HKCU\...\Run\AudCap` entry. To test dictation live, use an `#[ignore]` test.
 - The dictation live tests overwrite the clipboard and send key presses.
-- For a scratch transcriber, set `AUDCAP_TRANSCRIBER_SETTINGS` and `AUDCAP_TRANSCRIBER_ADDR` (another port).
+- To test speech recognition on this PC, run the ignored `local_stt` test with `AUDCAP_TEST_OPUS=<recording.opus>`.
 - The window uses WebView2. Screenshots of it are black. To check it, set `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` and use CDP.
 - Logs: `%APPDATA%\AudCap\logs`. Set `AUDCAP_LOG=debug` for more detail.

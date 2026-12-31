@@ -1,12 +1,12 @@
 //! Transcription through an OpenAI-compatible speech API
 //! (`POST {base_url}/audio/transcriptions`, config `[speech_api]`), an
-//! alternative to the local transcriber. Jobs run in the tray process
+//! alternative to this PC (`local_stt`). The queue here runs both kinds of job: they run in the tray process
 //! (`web_api::server::ServerHost`), one at a time; the window and other local
 //! apps (daily-driver) reach them over `/api/speech/*`.
 //!
 //! A job reads each speaker's channel as 16 kHz WAV pieces of 10 minutes
 //! (`audio::extract`, under the API's 25 MB upload limit), skips silent ones,
-//! and writes `<recording>.md` in the transcriber's layout. `verbose_json` gives
+//! and writes `<recording>.md` in the layout `transcript.ts` reads. `verbose_json` gives
 //! timed segments; a model that only answers `json` (gpt-4o-transcribe) gets
 //! 30-second slices, one transcript line each.
 
@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::audio::extract::{self, OUT_RATE};
-use crate::config::SpeechApi;
+use crate::config::{SpeechApi, Transcription};
 use crate::web_api::files::{self, RecordingJson};
 
 const PIECE_SECS: f64 = 600.0;
@@ -211,14 +211,14 @@ pub fn test(cfg: &SpeechApi) -> TestResult {
 
 // ── Transcript ───────────────────────────────────────────────────────────────
 
-/// `h:mm:ss` from an hour up, else `m:ss` (the transcriber's `duration`).
+/// `h:mm:ss` from an hour up, else `m:ss` (as in the transcript header).
 fn duration(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
 /// The header field saying how long the job took (from Transcribe to the transcript written).
-fn took_field(elapsed: Duration) -> (&'static str, String) {
+pub(crate) fn took_field(elapsed: Duration) -> (&'static str, String) {
     ("Transcription time", duration(elapsed.as_secs_f64()))
 }
 
@@ -227,7 +227,7 @@ fn clock(secs: f64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn label(speaker: &str) -> &'static str {
+pub(crate) fn label(speaker: &str) -> &'static str {
     if speaker == "others" { "Others" } else { "Me" }
 }
 
@@ -239,14 +239,14 @@ fn host_of(cfg: &SpeechApi) -> &str {
     cfg.base_url.split("://").nth(1).unwrap_or(&cfg.base_url).split('/').next().unwrap_or("")
 }
 
-/// Same layout as the transcriber's `app/markdown.py` (the frontend's `transcript.ts` reads it).
+/// The transcript file (the frontend's `transcript.ts` reads it).
 pub fn to_markdown(rec: &RecordingJson, duration_secs: f64, cfg: &SpeechApi, fields: &[(&str, String)], lines: &[Line]) -> String {
     let engine = format!("{} on {} (speech API)", cfg.model, host_of(cfg));
     to_markdown_with(rec, duration_secs, &engine, fields, lines)
 }
 
 /// `to_markdown` with the engine named by the caller and extra header fields after it.
-fn to_markdown_with(rec: &RecordingJson, duration_secs: f64, engine: &str, fields: &[(&str, String)], lines: &[Line]) -> String {
+pub(crate) fn to_markdown_with(rec: &RecordingJson, duration_secs: f64, engine: &str, fields: &[(&str, String)], lines: &[Line]) -> String {
     let stem = Path::new(&rec.file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut out = vec![format!("# Transcript: {stem}"), String::new(), format!("- **Recording:** `{}`", rec.file)];
     if !rec.started.is_empty() {
@@ -267,6 +267,12 @@ fn to_markdown_with(rec: &RecordingJson, duration_secs: f64, engine: &str, field
         out.push(String::new());
     }
     out.join("\n")
+}
+
+/// By time; Me first when both start together.
+pub(crate) fn sort_lines(lines: &mut [Line]) {
+    let order = |w: &str| if w == "Me" { 0 } else { 1 };
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0).then(order(&a.1).cmp(&order(&b.1))));
 }
 
 fn silent(samples: &[i16]) -> bool {
@@ -313,12 +319,21 @@ pub struct JobView {
     pub error: String,
     /// Seconds since the epoch.
     pub created: f64,
+    /// api | local
     pub source: &'static str,
+}
+
+/// What does a job.
+#[derive(Clone, Debug)]
+pub enum Target {
+    Api(SpeechApi),
+    /// This PC, with its language and custom words.
+    Local(Transcription),
 }
 
 struct Job {
     view: JobView,
-    cfg: SpeechApi,
+    target: Target,
     root: PathBuf,
     cancel: Arc<AtomicBool>,
 }
@@ -329,7 +344,7 @@ struct State {
     next_id: u64,
 }
 
-/// The tray's queue of speech-API jobs (one worker thread).
+/// The tray's queue of transcriptions (one worker thread).
 pub struct Jobs {
     state: Arc<Mutex<State>>,
     worker: Mutex<Option<Sender<u64>>>,
@@ -351,10 +366,12 @@ impl Jobs {
     }
 
     /// Queues `rec_id` (under `root`); an already queued/running job for it is returned instead.
-    pub fn submit(&self, root: &Path, rec_id: &str, cfg: &SpeechApi) -> Result<JobView, String> {
-        if !cfg.configured() {
-            return Err("Set up the speech API in Settings first.".into());
-        }
+    pub fn submit(&self, root: &Path, rec_id: &str, target: Target) -> Result<JobView, String> {
+        let source = match &target {
+            Target::Api(cfg) if !cfg.configured() => return Err("Set up the speech API in Settings first.".into()),
+            Target::Api(_) => "api",
+            Target::Local(_) => "local",
+        };
         if files::resolve_recording(root, rec_id).is_none() {
             return Err("no such recording".into());
         }
@@ -365,8 +382,8 @@ impl Jobs {
         let id = st.next_id;
         st.next_id += 1;
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        let view = JobView { id, rec_id: rec_id.into(), state: "queued".into(), phase: "Queued".into(), progress: 0.0, error: String::new(), created, source: "api" };
-        st.jobs.push_back(Job { view: view.clone(), cfg: cfg.clone(), root: root.to_path_buf(), cancel: Arc::new(AtomicBool::new(false)) });
+        let view = JobView { id, rec_id: rec_id.into(), state: "queued".into(), phase: "Queued".into(), progress: 0.0, error: String::new(), created, source };
+        st.jobs.push_back(Job { view: view.clone(), target, root: root.to_path_buf(), cancel: Arc::new(AtomicBool::new(false)) });
         while st.jobs.iter().filter(|j| !matches!(j.view.state.as_str(), "queued" | "running")).count() > KEEP_FINISHED {
             if let Some(i) = st.jobs.iter().position(|j| !matches!(j.view.state.as_str(), "queued" | "running")) {
                 st.jobs.remove(i);
@@ -416,14 +433,14 @@ impl Jobs {
 }
 
 fn work(state: &Arc<Mutex<State>>, id: u64) {
-    let (rec_id, cfg, root, cancel) = {
+    let (rec_id, target, root, cancel) = {
         let mut st = state.lock().unwrap();
         let Some(j) = st.jobs.iter_mut().find(|j| j.view.id == id) else { return };
         if j.view.state != "queued" {
             return;
         }
         (j.view.state, j.view.phase) = ("running".into(), "Starting".into());
-        (j.view.rec_id.clone(), j.cfg.clone(), j.root.clone(), Arc::clone(&j.cancel))
+        (j.view.rec_id.clone(), j.target.clone(), j.root.clone(), Arc::clone(&j.cancel))
     };
     let update = |phase: &str, progress: Option<f64>| {
         let mut st = state.lock().unwrap();
@@ -436,14 +453,17 @@ fn work(state: &Arc<Mutex<State>>, id: u64) {
             }
         }
     };
-    let result = run(&root, &rec_id, &cfg, &cancel, &update);
+    let result = match &target {
+        Target::Api(cfg) => run(&root, &rec_id, cfg, &cancel, &update),
+        Target::Local(speech) => crate::local_stt::ENGINE.run(&root, &rec_id, speech, &cancel, &update),
+    };
     let mut st = state.lock().unwrap();
     if let Some(j) = st.jobs.iter_mut().find(|j| j.view.id == id) {
         match result {
             Ok(()) => (j.view.state, j.view.phase, j.view.progress) = ("done".into(), "Done".into(), 1.0),
             Err(_) if cancel.load(Ordering::Relaxed) => (j.view.state, j.view.phase) = ("cancelled".into(), "Cancelled".into()),
             Err(e) => {
-                tracing::warn!("speech API transcription of {rec_id} failed: {e}");
+                tracing::warn!("transcription of {rec_id} failed: {e}");
                 (j.view.state, j.view.phase, j.view.error) = ("error".into(), "Failed".into(), e);
             }
         }
@@ -467,12 +487,7 @@ enum Server {
 /// laptop speakers and fills in what Whisper skipped, and gives back lines labelled Me / Others
 /// (`run_meeting`). Any other OpenAI-compatible API gets each channel in 10-minute pieces (`run_pieces`).
 pub fn run(root: &Path, rec_id: &str, cfg: &SpeechApi, cancel: &AtomicBool, update: &dyn Fn(&str, Option<f64>)) -> Result<(), String> {
-    let path = files::resolve_recording(root, rec_id).ok_or("The recording is gone.")?;
-    let rec = crate::recordings::list(root)
-        .iter()
-        .map(|r| files::recording_json(root, r))
-        .find(|r| r.id == rec_id)
-        .ok_or("The recording is gone.")?;
+    let (path, rec) = files::find_recording(root, rec_id).ok_or("The recording is gone.")?;
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
@@ -516,7 +531,7 @@ fn probe(cfg: &SpeechApi) -> Result<Server, String> {
     })
 }
 
-fn write_md(path: &Path, md: String) -> Result<(), String> {
+pub(crate) fn write_md(path: &Path, md: String) -> Result<(), String> {
     let (dest, tmp) = (files::sibling(path, "md"), files::sibling(path, "md.tmp"));
     std::fs::write(&tmp, md).and_then(|()| std::fs::rename(&tmp, &dest)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -690,8 +705,7 @@ fn run_pieces(path: &Path, rec: &RecordingJson, cfg: &SpeechApi, extra: &[(&str,
     }
     check()?;
     update("Saving", Some(0.99));
-    let order = |w: &str| if w == "Me" { 0 } else { 1 };
-    lines.sort_by(|a, b| a.0.total_cmp(&b.0).then(order(&a.1).cmp(&order(&b.1))));
+    sort_lines(&mut lines);
     write_md(path, to_markdown(rec, total, cfg, &[took_field(t0.elapsed())], &lines))
 }
 
@@ -736,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_matches_the_transcriber_layout() {
+    fn markdown_has_the_layout_the_window_reads() {
         let rec = RecordingJson {
             id: "2026/11/2026-11-25_1015_Teams.opus".into(),
             file: "2026-11-25_1015_Teams.opus".into(),
@@ -998,9 +1012,9 @@ mod tests {
         recording(dir.path(), 1);
         let (url, _) = fake_api(vec![NOT_WHISPER_MAX, (200, r#"{"text":"ok"}"#)]);
         let jobs = Jobs::new();
-        assert!(jobs.submit(dir.path(), "a.opus", &SpeechApi::default()).is_err(), "not set up");
-        assert!(jobs.submit(dir.path(), "missing.opus", &cfg(&url)).is_err());
-        let j = jobs.submit(dir.path(), "a.opus", &cfg(&url)).unwrap();
+        assert!(jobs.submit(dir.path(), "a.opus", Target::Api(SpeechApi::default())).is_err(), "not set up");
+        assert!(jobs.submit(dir.path(), "missing.opus", Target::Api(cfg(&url))).is_err());
+        let j = jobs.submit(dir.path(), "a.opus", Target::Api(cfg(&url))).unwrap();
         assert_eq!((j.source, j.state.as_str()), ("api", "queued"));
         let t0 = Instant::now();
         while jobs.list()[0].state != "done" {

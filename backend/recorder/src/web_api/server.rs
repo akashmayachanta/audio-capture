@@ -1,6 +1,6 @@
 //! Loopback HTTP for other apps on this machine (daily-driver's Recordings page):
 //! the window's `web_api::handle` routes for recordings (read, delete, a WAV
-//! piece of one channel, writing a transcript) and starting the transcriber. Settings, devices and the desktop actions (folder
+//! piece of one channel, writing a transcript) and transcribing. Settings, devices and the desktop actions (folder
 //! picker, Explorer, key detection) stay window-only. Runs in the tray process on
 //! `127.0.0.1:<web_port>`; one request per connection (`Connection: close`), so,
 //! like `dictation::client`, no library is needed.
@@ -14,7 +14,7 @@ use std::time::Duration;
 use http::{header, Request, Response, StatusCode};
 use serde_json::json;
 
-use super::{handle, Host, LaunchStatus};
+use super::{handle, Host};
 use crate::audio::device::DeviceInfo;
 
 /// `api/<route>` paths served over HTTP; everything else is 404.
@@ -24,8 +24,6 @@ pub const ROUTES: &[&str] = &[
     "recording",
     "audio",
     "pcm",
-    "transcriber",
-    "transcriber/start",
     "speech/settings",
     "speech/test",
     "speech/jobs",
@@ -40,17 +38,16 @@ const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 type Resp = Response<Vec<u8>>;
 
-/// The `Host` for HTTP callers: config and the transcriber launcher. The desktop
+/// The `Host` for HTTP callers: config and the job queue. The desktop
 /// actions are never routed here (see `ROUTES`), so they do nothing.
 pub struct ServerHost {
     config_path: PathBuf,
-    transcriber: crate::transcriber::Launcher,
     speech: crate::speech_api::Jobs,
 }
 
 impl ServerHost {
-    pub fn new(config_path: PathBuf, transcriber_log: PathBuf) -> Self {
-        Self { config_path, transcriber: crate::transcriber::Launcher::new(transcriber_log), speech: crate::speech_api::Jobs::new() }
+    pub fn new(config_path: PathBuf) -> Self {
+        Self { config_path, speech: crate::speech_api::Jobs::new() }
     }
 }
 
@@ -65,15 +62,6 @@ impl Host for ServerHost {
         None
     }
     fn open_folder(&self, _dir: &Path) {}
-    fn exe_path(&self) -> PathBuf {
-        std::env::current_exe().unwrap_or_default()
-    }
-    fn start_transcriber(&self, dir: &Path) -> Result<(), String> {
-        self.transcriber.start(dir, None)
-    }
-    fn transcriber_status(&self) -> LaunchStatus {
-        self.transcriber.status()
-    }
     fn detect_key(&self, _timeout: Duration) -> Option<(String, String)> {
         None
     }
@@ -83,7 +71,7 @@ impl Host for ServerHost {
 }
 
 /// Sends `req` to this server in the tray (`127.0.0.1:port`) and returns its
-/// reply: how the window reaches the tray's speech-API jobs.
+/// reply: how the window reaches the tray's transcription jobs.
 pub fn forward(port: u16, req: &Request<Vec<u8>>) -> Resp {
     let unreachable = || error(StatusCode::SERVICE_UNAVAILABLE, "The AudCap tray is not running, or its web_port is 0 (config.toml).");
     if port == 0 {
@@ -247,7 +235,7 @@ mod tests {
 
     fn host() -> (tempfile::TempDir, ServerHost) {
         let dir = tempfile::tempdir().unwrap();
-        let host = ServerHost::new(dir.path().join("config.toml"), dir.path().join("t.log"));
+        let host = ServerHost::new(dir.path().join("config.toml"));
         // Never point a test at the real recordings folder.
         let mut c = Config::default();
         c.output_dir = dir.path().join("rec");
@@ -269,9 +257,9 @@ mod tests {
 
     #[test]
     fn reads_a_request_with_headers_and_body() {
-        let req = parse("POST /api/transcriber/start?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8766\r\nContent-Length: 2\r\nRange: bytes=0-\r\n\r\n{}rest").unwrap();
+        let req = parse("POST /api/speech/transcribe?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8766\r\nContent-Length: 2\r\nRange: bytes=0-\r\n\r\n{}rest").unwrap();
         assert_eq!(req.method(), "POST");
-        assert_eq!(req.uri().path(), "/api/transcriber/start");
+        assert_eq!(req.uri().path(), "/api/speech/transcribe");
         assert_eq!(req.uri().query(), Some("x=1"));
         assert_eq!(req.headers()["host"], "127.0.0.1:8766");
         assert_eq!(req.headers()["range"], "bytes=0-");

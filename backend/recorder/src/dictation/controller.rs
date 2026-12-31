@@ -26,8 +26,8 @@ pub enum Action {
     /// This press is a dictation (held `HOLD_MS`, or hands-free): an engine that
     /// connects to a server may do so now.
     Confirm,
-    /// Start the speech service if it is not running.
-    EnsureServer,
+    /// Load the speech model, when dictation runs on this PC.
+    LoadModel,
     ShowListening,
     HideOverlay,
     /// Drop the capture (a tap): nothing worth keeping.
@@ -78,14 +78,14 @@ impl Controller {
         let (next, actions) = match (self.state, input) {
             (S::Idle, Input::Gesture(G::Pressed)) => (S::Pending, vec![A::StartCapture]),
             (S::Idle, Input::Gesture(G::DoubleTap)) => {
-                (S::Toggle, vec![A::StartCapture, A::Confirm, A::EnsureServer, A::ShowListening])
+                (S::Toggle, vec![A::StartCapture, A::Confirm, A::LoadModel, A::ShowListening])
             }
-            (S::Pending, Input::Gesture(G::ShowOverlay)) => (S::Hold, vec![A::EnsureServer, A::ShowListening]),
+            (S::Pending, Input::Gesture(G::ShowOverlay)) => (S::Hold, vec![A::LoadModel, A::ShowListening]),
             (S::Pending, Input::Gesture(G::TapDiscarded)) => (S::Idle, vec![A::DiscardCapture]),
             (S::Hold, Input::Gesture(G::TapDiscarded)) => (S::Idle, vec![A::DiscardCapture, A::HideOverlay]),
             (S::Pending | S::Hold, Input::Gesture(G::HoldReleased)) => (S::Transcribing, vec![A::FinishCapture]),
             (S::Pending | S::Hold, Input::Gesture(G::HoldConfirmed)) => (self.state, vec![A::Confirm]),
-            (S::Pending, Input::Gesture(G::DoubleTap)) => (S::Toggle, vec![A::Confirm, A::EnsureServer, A::ShowListening]),
+            (S::Pending, Input::Gesture(G::DoubleTap)) => (S::Toggle, vec![A::Confirm, A::LoadModel, A::ShowListening]),
             (S::Hold, Input::Gesture(G::DoubleTap)) => (S::Toggle, vec![A::Confirm]),
             (S::Pending | S::Hold | S::Toggle, Input::StreamEnded) => (S::Transcribing, vec![A::FinishCapture]),
             (S::Pending | S::Hold, Input::Gesture(G::Cancelled)) => (S::Idle, vec![A::CancelCapture, A::HideOverlay]),
@@ -163,9 +163,9 @@ mod tests {
     }
 
     #[test]
-    fn holding_shows_the_overlay_and_makes_sure_the_server_is_up() {
+    fn holding_shows_the_overlay_and_loads_the_model() {
         let mut c = pending();
-        assert_eq!(g(&mut c, G::ShowOverlay), vec![Action::EnsureServer, Action::ShowListening]);
+        assert_eq!(g(&mut c, G::ShowOverlay), vec![Action::LoadModel, Action::ShowListening]);
         assert_eq!(c.state(), State::Hold);
     }
 
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn double_tap_toggles_on_keeping_the_capture_from_the_second_press() {
         let mut c = pending();
-        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::Confirm, Action::EnsureServer, Action::ShowListening]);
+        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::Confirm, Action::LoadModel, Action::ShowListening]);
         assert_eq!(c.state(), State::Toggle);
     }
 
@@ -217,7 +217,7 @@ mod tests {
         let mut c = c();
         assert_eq!(
             g(&mut c, G::DoubleTap),
-            vec![Action::StartCapture, Action::Confirm, Action::EnsureServer, Action::ShowListening]
+            vec![Action::StartCapture, Action::Confirm, Action::LoadModel, Action::ShowListening]
         );
         assert_eq!(c.state(), State::Toggle);
     }
@@ -373,9 +373,9 @@ mod tests {
     #[test]
     fn hands_free_confirms() {
         let mut c = c();
-        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::StartCapture, Action::Confirm, Action::EnsureServer, Action::ShowListening]);
+        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::StartCapture, Action::Confirm, Action::LoadModel, Action::ShowListening]);
         let mut c = pending();
-        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::Confirm, Action::EnsureServer, Action::ShowListening]);
+        assert_eq!(g(&mut c, G::DoubleTap), vec![Action::Confirm, Action::LoadModel, Action::ShowListening]);
         let mut c = hold();
         assert_eq!(g(&mut c, G::DoubleTap), vec![Action::Confirm]);
     }
